@@ -21,6 +21,11 @@ from umap_transfer import (
 )
 
 
+def _make_mock_adata(n_obs: int, obsm: dict | None = None):
+    """Create a lightweight duck-typed AnnData-like container."""
+    return SimpleNamespace(n_obs=n_obs, obsm={} if obsm is None else dict(obsm))
+
+
 def _make_mock_cellmapper(
     W: sparse.csr_matrix,
     ref_umap: np.ndarray,
@@ -29,8 +34,8 @@ def _make_mock_cellmapper(
     obsm_key: str = "X_umap",
 ):
     """Create a duck-typed CellMapper object matching quadbio/cellmapper layouts."""
-    ref_adata = SimpleNamespace(obsm={obsm_key: ref_umap.copy()})
-    query_adata = SimpleNamespace(obsm={})
+    ref_adata = _make_mock_adata(ref_umap.shape[0], {obsm_key: ref_umap.copy()})
+    query_adata = _make_mock_adata(W.shape[0])
     if style == "mapping_matrix":
         return SimpleNamespace(
             mapping_matrix=W,
@@ -114,6 +119,87 @@ class TestInputExtraction(unittest.TestCase):
         cmap = _make_mock_cellmapper(W, ref_umap, style="self_mapping")
         emb = project_umap_irls(cmap)
         np.testing.assert_allclose(emb, ref_umap)
+
+    def test_anndata_plus_bipartite_matrix_api(self):
+        """All public entry points support (W, ref_adata, query_adata) without CellMapper."""
+        W, ref_umap = _make_two_cluster_outlier_case(seed=13)
+        y_linear = linear_weighted_average(W, ref_umap)
+        ref_adata = _make_mock_adata(ref_umap.shape[0], {"X_umap": ref_umap.copy()})
+        query_adata = _make_mock_adata(W.shape[0], {"X_umap_linear": y_linear.copy()})
+
+        # Reference baseline via raw matrix + ndarray
+        emb_irls_raw = project_umap_irls(W, ref_umap, kernel="cauchy")
+        emb_sgd_raw = project_umap_sgd(W, ref_umap, n_epochs=60, random_state=7)
+
+        # 1. Keyword ref_adata + query_adata + key_added (Option 2)
+        emb_irls_ad = project_umap_irls(
+            W,
+            ref_adata=ref_adata,
+            query_adata=query_adata,
+            obsm_key="X_umap",
+            key_added="X_umap_irls",
+        )
+        np.testing.assert_allclose(emb_irls_ad, emb_irls_raw)
+        self.assertIn("X_umap_irls", query_adata.obsm)
+        np.testing.assert_allclose(query_adata.obsm["X_umap_irls"], emb_irls_raw)
+
+        # 2. Positional ref_adata + query_adata + key_added (Option 1)
+        emb_sgd_ad = project_umap_sgd(
+            W,
+            ref_adata,
+            query_adata=query_adata,
+            obsm_key="X_umap",
+            n_epochs=60,
+            key_added="X_umap_sgd",
+            random_state=7,
+        )
+        np.testing.assert_allclose(emb_sgd_ad, emb_sgd_raw)
+        np.testing.assert_allclose(query_adata.obsm["X_umap_sgd"], emb_sgd_raw)
+
+        # 3. Initializing from query_adata.obsm[init_obsm_key] via project_umap wrapper
+        emb_sgd_init = project_umap(
+            W,
+            ref_adata=ref_adata,
+            query_adata=query_adata,
+            method="sgd",
+            obsm_key="X_umap",
+            init_obsm_key="X_umap_linear",
+            n_epochs=60,
+            key_added="X_umap_sgd_from_lin",
+            random_state=7,
+        )
+        emb_sgd_init_raw = project_umap_sgd(
+            W, ref_umap, init=y_linear, n_epochs=60, random_state=7
+        )
+        np.testing.assert_allclose(emb_sgd_init, emb_sgd_init_raw)
+        np.testing.assert_allclose(query_adata.obsm["X_umap_sgd_from_lin"], emb_sgd_init_raw)
+
+        # 4. Option 2 via init_obsm_key on query_adata
+        emb_irls_init = project_umap(
+            W,
+            ref_adata=ref_adata,
+            query_adata=query_adata,
+            method="irls",
+            obsm_key="X_umap",
+            init_obsm_key="X_umap_linear",
+        )
+        emb_irls_init_raw = project_umap_irls(W, ref_umap, init=y_linear)
+        np.testing.assert_allclose(emb_irls_init, emb_irls_init_raw)
+
+        # 5. Validation errors
+        with self.assertRaises(ValueError):
+            # Passing both ref_umap and ref_adata
+            extract_bipartite_inputs(W, ref_umap, ref_adata=ref_adata)
+        with self.assertRaises(ValueError):
+            # Mismatched query_adata.n_obs
+            bad_query = _make_mock_adata(W.shape[0] + 5)
+            extract_bipartite_inputs(W, ref_adata=ref_adata, query_adata=bad_query)
+        with self.assertRaises(ValueError):
+            # key_added without query_adata
+            project_umap_irls(W, ref_umap, key_added="X_umap_irls")
+        with self.assertRaises(ValueError):
+            # key_added without query_adata for SGD
+            project_umap_sgd(W, ref_umap, key_added="X_umap_sgd")
 
     def test_shape_and_validation_errors(self):
         W, ref_umap = _make_two_cluster_outlier_case()

@@ -117,30 +117,37 @@ def main() -> None:
     W, ref_umap, true_pos, scenario = _build_synthetic_atlas()
     ref_tree = cKDTree(ref_umap)
 
-    # Wrap in a duck-typed CellMapper object to demonstrate CellMapper input directly
-    cmap = SimpleNamespace(
-        mapping_matrix=W,
-        reference=SimpleNamespace(obsm={"X_umap": ref_umap}),
-        query=SimpleNamespace(obsm={}),
-    )
+    # Wrap in lightweight AnnData-like containers (works identically with real AnnData or raw arrays)
+    ref_adata = SimpleNamespace(n_obs=ref_umap.shape[0], obsm={"X_umap": ref_umap})
+    query_adata = SimpleNamespace(n_obs=W.shape[0], obsm={})
 
     methods = {}
 
     t0 = time.perf_counter()
-    methods["Linear (CellMapper)"] = (
+    methods["Linear (weighted avg)"] = (
         linear_weighted_average(W, ref_umap),
         time.perf_counter() - t0,
     )
 
     t0 = time.perf_counter()
     res_cauchy = project_umap_irls(
-        cmap, kernel="cauchy", key_added="X_umap_cauchy", return_details=True
+        W,
+        ref_adata=ref_adata,
+        query_adata=query_adata,
+        kernel="cauchy",
+        key_added="X_umap_cauchy",
+        return_details=True,
     )
     methods["Option 2: Cauchy IRLS"] = (res_cauchy.embedding, time.perf_counter() - t0)
 
     t0 = time.perf_counter()
     res_gauss = project_umap_irls(
-        cmap, kernel="gaussian", key_added="X_umap_gauss", return_details=True
+        W,
+        ref_adata=ref_adata,
+        query_adata=query_adata,
+        kernel="gaussian",
+        key_added="X_umap_gauss",
+        return_details=True,
     )
     methods["Option 2: Gaussian Mean-Shift"] = (
         res_gauss.embedding,
@@ -149,7 +156,9 @@ def main() -> None:
 
     t0 = time.perf_counter()
     res_sgd = project_umap_sgd(
-        cmap,
+        W,
+        ref_adata=ref_adata,
+        query_adata=query_adata,
         n_epochs=100,
         min_dist=0.1,
         spread=1.0,

@@ -48,17 +48,22 @@ def _is_matrix_like(obj: Any) -> bool:
     return sparse.issparse(obj) or isinstance(obj, np.ndarray)
 
 
+def _is_anndata_like(obj: Any) -> bool:
+    """Duck-type check for AnnData-like containers exposing ``.obsm``."""
+    return obj is not None and not _is_matrix_like(obj) and hasattr(obj, "obsm")
+
+
 def _extract_matrix_from_cellmapper(
     cmap: Any,
     matrix_attr: Optional[str] = None,
 ) -> MatrixLike:
-    """Extract the (n_query, n_ref) weighted adjacency matrix from a CellMapper object."""
+    """Extract the ``(n_query, n_ref)`` weighted adjacency matrix from a CellMapper-like object."""
     if matrix_attr is not None:
         mat = getattr(cmap, matrix_attr, None)
         if mat is not None:
             return mat
         raise AttributeError(
-            f"Provided CellMapper object has no attribute '{matrix_attr}'."
+            f"Provided object has no attribute '{matrix_attr}'."
         )
 
     # 1. Public mapping_matrix property/attribute
@@ -88,67 +93,77 @@ def _extract_matrix_from_cellmapper(
         return obsp["mapping_matrix"]
 
     raise ValueError(
-        "Could not extract a bipartite weighted matrix from the CellMapper object. "
-        "Ensure you have computed the mapping matrix first (e.g. "
-        "`cmap.compute_neighbors(...); cmap.compute_mapping_matrix(...)` or `cmap.map(...)`), "
-        "or pass the matrix directly."
+        "Could not extract a bipartite weighted adjacency matrix from `source`. "
+        "Pass a `(n_query, n_ref)` sparse/dense matrix directly, or ensure the "
+        "mapping object has computed its mapping matrix."
     )
 
 
-def _extract_ref_umap_from_cellmapper(
-    cmap: Any,
-    obsm_key: str = "X_umap",
+def _extract_embedding_from_adata(
+    adata: Any,
+    obsm_key: str,
+    *,
+    role: str = "reference",
 ) -> np.ndarray:
-    """Extract reference embedding coordinates from a CellMapper object."""
-    ref_adata = getattr(cmap, "reference", None)
-    if ref_adata is None:
-        # Self-mapping mode in CellMapper uses query as reference
-        ref_adata = getattr(cmap, "query", None)
-
-    if ref_adata is None or not hasattr(ref_adata, "obsm"):
+    """Read an embedding array from ``adata.obsm[obsm_key]``."""
+    if adata is None or not hasattr(adata, "obsm"):
         raise ValueError(
-            "Could not locate reference AnnData with `.obsm` on the CellMapper object. "
-            "Please pass `ref_umap` explicitly."
+            f"Expected a {role} AnnData-like object with `.obsm`."
         )
-
-    if obsm_key not in ref_adata.obsm:
-        available = list(ref_adata.obsm.keys())
+    if obsm_key not in adata.obsm:
+        available = list(adata.obsm.keys())
         raise KeyError(
-            f"Reference AnnData `.obsm` does not contain '{obsm_key}'. "
+            f"{role.capitalize()} AnnData `.obsm` does not contain '{obsm_key}'. "
             f"Available keys: {available}"
         )
-
-    return np.asarray(ref_adata.obsm[obsm_key])
+    return np.asarray(adata.obsm[obsm_key], dtype=np.float64)
 
 
 def extract_bipartite_inputs(
     source: Any,
-    ref_umap: Optional[np.ndarray] = None,
+    ref_umap: Optional[Any] = None,
     *,
+    ref_adata: Optional[Any] = None,
+    query_adata: Optional[Any] = None,
     obsm_key: str = "X_umap",
     matrix_attr: Optional[str] = None,
     weight_power: float = 1.0,
 ) -> Tuple[sparse.csr_matrix, np.ndarray, Optional[Any]]:
-    """Normalize either a CellMapper object or a bipartite matrix into ``(W, ref_umap, cmap)``.
+    """Normalize bipartite graph + reference/query inputs into ``(W, ref_coords, query_adata)``.
+
+    Supports three input modes (all duck-typed, with no hard dependency on
+    ``anndata`` or ``cellmapper``):
+
+    1. **Matrix + array:** ``source=W`` (sparse/dense ``(n_query, n_ref)``) and
+       ``ref_umap=coords`` (``(n_ref, n_dims)``).
+    2. **Matrix + AnnData:** ``source=W`` with ``ref_adata=adata_ref`` (or
+       ``ref_umap=adata_ref``) and optional ``query_adata=adata_query``. Reads
+       reference coordinates from ``adata_ref.obsm[obsm_key]`` and returns
+       ``adata_query`` so ``init="query_obsm"`` and ``key_added`` work seamlessly.
+    3. **CellMapper object (optional):** ``source=cmap`` (duck-typed), reading
+       the bipartite matrix, reference ``.obsm[obsm_key]``, and query AnnData.
 
     Parameters
     ----------
-    source : CellMapper or scipy.sparse.spmatrix or np.ndarray
-        Either a fitted ``CellMapper`` instance or a bipartite weighted adjacency
-        matrix of shape ``(n_query, n_ref)`` with non-negative weights.
-    ref_umap : np.ndarray, optional
-        Reference embedding of shape ``(n_ref, n_dims)``. Required when ``source``
-        is a matrix; optional when ``source`` is a ``CellMapper`` object (in which
-        case it is read from ``source.reference.obsm[obsm_key]``).
+    source : scipy.sparse.spmatrix or np.ndarray or CellMapper
+        Bipartite weighted adjacency matrix of shape ``(n_query, n_ref)`` with
+        non-negative weights, or a fitted ``CellMapper``-like object.
+    ref_umap : np.ndarray or AnnData, optional
+        Reference embedding of shape ``(n_ref, n_dims)`` or a reference ``AnnData``
+        object (from which ``.obsm[obsm_key]`` is extracted).
+    ref_adata : AnnData, optional
+        Reference ``AnnData`` object containing ``.obsm[obsm_key]``. Alternative
+        to passing ``ref_umap``.
+    query_adata : AnnData, optional
+        Query ``AnnData`` object. Used for validating ``n_obs == n_query``,
+        reading initial coordinates via ``init="query_obsm"`` / ``init_obsm_key``,
+        and writing output coordinates when ``key_added`` is provided.
     obsm_key : str, default="X_umap"
-        Key in ``reference.obsm`` used when ``source`` is a ``CellMapper`` object
-        and ``ref_umap`` is not explicitly provided.
+        Key in ``ref_adata.obsm`` containing the reference UMAP coordinates.
     matrix_attr : str, optional
-        Optional attribute name on a ``CellMapper`` object from which to read the
-        bipartite matrix.
+        Optional attribute name if extracting the matrix from a wrapper object.
     weight_power : float, default=1.0
         Optional exponent applied to non-zero weights (``w ** weight_power``).
-        Values ``> 1`` sharpen latent weights before 2D-aware projection.
 
     Returns
     -------
@@ -157,37 +172,66 @@ def extract_bipartite_inputs(
         positive stored entries.
     ref_coords : np.ndarray
         Float64 array of shape ``(n_ref, n_dims)``.
-    cmap_obj : Any or None
-        The original ``CellMapper`` object if one was passed, else ``None``.
+    resolved_query_adata : Any or None
+        Query ``AnnData`` object (from ``query_adata`` or ``source.query``), or ``None``.
     """
     if weight_power <= 0:
         raise ValueError(f"`weight_power` must be positive, got {weight_power}.")
 
+    if ref_umap is not None and ref_adata is not None:
+        raise ValueError("Pass either `ref_umap` or `ref_adata`, not both.")
+
+    resolved_query_adata = query_adata
+
     if _is_matrix_like(source):
-        cmap_obj = None
         raw_mat = source
-        if ref_umap is None:
-            raise ValueError(
-                "`ref_umap` must be provided when `source` is a matrix."
+        if ref_adata is not None:
+            ref_coords = _extract_embedding_from_adata(
+                ref_adata, obsm_key, role="reference"
             )
-        ref_coords = np.asarray(ref_umap, dtype=np.float64)
-    else:
-        cmap_obj = source
-        raw_mat = _extract_matrix_from_cellmapper(source, matrix_attr=matrix_attr)
-        if ref_umap is None:
-            ref_coords = np.asarray(
-                _extract_ref_umap_from_cellmapper(source, obsm_key=obsm_key),
-                dtype=np.float64,
-            )
+        elif ref_umap is not None:
+            if _is_anndata_like(ref_umap):
+                ref_coords = _extract_embedding_from_adata(
+                    ref_umap, obsm_key, role="reference"
+                )
+            else:
+                ref_coords = np.asarray(ref_umap, dtype=np.float64)
         else:
-            ref_coords = np.asarray(ref_umap, dtype=np.float64)
+            raise ValueError(
+                "Either `ref_umap` or `ref_adata` must be provided when `source` is a matrix."
+            )
+    else:
+        # Optional CellMapper-like object support (duck-typed)
+        raw_mat = _extract_matrix_from_cellmapper(source, matrix_attr=matrix_attr)
+        if resolved_query_adata is None:
+            resolved_query_adata = getattr(source, "query", None)
+
+        if ref_adata is not None:
+            ref_coords = _extract_embedding_from_adata(
+                ref_adata, obsm_key, role="reference"
+            )
+        elif ref_umap is not None:
+            if _is_anndata_like(ref_umap):
+                ref_coords = _extract_embedding_from_adata(
+                    ref_umap, obsm_key, role="reference"
+                )
+            else:
+                ref_coords = np.asarray(ref_umap, dtype=np.float64)
+        else:
+            cm_ref = getattr(source, "reference", None)
+            if cm_ref is None:
+                # Self-mapping mode uses query as reference
+                cm_ref = getattr(source, "query", None)
+            ref_coords = _extract_embedding_from_adata(
+                cm_ref, obsm_key, role="reference"
+            )
 
     if ref_coords.ndim != 2:
         raise ValueError(
-            f"`ref_umap` must be a 2D array of shape (n_ref, n_dims), got shape {ref_coords.shape}."
+            f"Reference UMAP must be a 2D array of shape (n_ref, n_dims), got shape {ref_coords.shape}."
         )
     if not np.all(np.isfinite(ref_coords)):
-        raise ValueError("`ref_umap` contains NaN or infinite values.")
+        raise ValueError("Reference UMAP contains NaN or infinite values.")
 
     if sparse.issparse(raw_mat):
         W = raw_mat.tocsr(copy=True).astype(np.float64)
@@ -205,9 +249,17 @@ def extract_bipartite_inputs(
             hint = " Did you pass a transposed (n_ref, n_query) matrix?"
         raise ValueError(
             f"Incompatible shapes: adjacency matrix has shape {W.shape} "
-            f"(expected n_ref={ref_coords.shape[0]} columns to match `ref_umap` "
-            f"shape {ref_coords.shape}).{hint}"
+            f"(expected n_ref={ref_coords.shape[0]} columns to match reference "
+            f"embedding shape {ref_coords.shape}).{hint}"
         )
+
+    if resolved_query_adata is not None:
+        q_n_obs = getattr(resolved_query_adata, "n_obs", None)
+        if q_n_obs is not None and int(q_n_obs) != W.shape[0]:
+            raise ValueError(
+                f"Incompatible query size: `query_adata` has n_obs={q_n_obs}, "
+                f"but bipartite matrix has n_query={W.shape[0]} rows."
+            )
 
     if W.nnz > 0:
         if not np.all(np.isfinite(W.data)):
@@ -228,7 +280,7 @@ def extract_bipartite_inputs(
             stacklevel=3,
         )
 
-    return W, ref_coords, cmap_obj
+    return W, ref_coords, resolved_query_adata
 
 
 def pack_csr_batch(
@@ -280,7 +332,7 @@ def linear_weighted_average(
     W: sparse.csr_matrix,
     ref_umap: np.ndarray,
 ) -> np.ndarray:
-    """Compute standard CellMapper-style row-normalized linear weighted average."""
+    """Compute standard row-normalized linear weighted average (barycentric projection)."""
     n_query = W.shape[0]
     n_dims = ref_umap.shape[1]
     row_sums = np.asarray(W.sum(axis=1)).ravel()
@@ -368,7 +420,6 @@ def estimate_umap_scale(
 
     base_scale = max(ref_scale, query_scale)
     if base_scale <= 0.0:
-        # Degenerate fallback: fraction of bounding-box diagonal
         span = float(np.linalg.norm(ref_umap.max(axis=0) - ref_umap.min(axis=0)))
         base_scale = 0.02 * span if span > 0 else 1.0
 
@@ -445,36 +496,29 @@ def compute_projection_diagnostics(
     }
 
 
-def extract_query_umap_from_cellmapper(
-    cmap: Any,
+def extract_query_embedding_from_adata(
+    query_adata: Any,
     obsm_key: str = "X_umap",
 ) -> np.ndarray:
-    """Extract an existing query embedding (e.g. from ``cmap.map_obsm``) from ``cmap.query.obsm``."""
-    query_adata = getattr(cmap, "query", None)
+    """Extract initial query coordinates from ``query_adata.obsm[obsm_key]``."""
     if query_adata is None or not hasattr(query_adata, "obsm"):
         raise ValueError(
-            "Could not locate query AnnData with `.obsm` on the CellMapper object. "
-            "Pass the initial coordinates directly as `init=query_umap`."
+            "`init='query_obsm'` / `init_obsm_key` requires `query_adata` "
+            "(an AnnData-like object with `.obsm`). Otherwise pass the array "
+            "directly via `init=query_umap`."
         )
-    if obsm_key not in query_adata.obsm:
-        available = list(query_adata.obsm.keys())
-        raise KeyError(
-            f"Query AnnData `.obsm` does not contain '{obsm_key}'. "
-            f"Run `cmap.map_obsm('{obsm_key}')` first or pass `init=query_umap`. "
-            f"Available keys: {available}"
-        )
-    return np.asarray(query_adata.obsm[obsm_key], dtype=np.float64)
+    return _extract_embedding_from_adata(query_adata, obsm_key, role="query")
 
 
-def store_in_cellmapper(
-    cmap: Any,
+def store_in_query_adata(
+    query_adata: Any,
     embedding: np.ndarray,
     key_added: str,
 ) -> None:
-    """Optionally write projected coordinates into ``cmap.query.obsm[key_added]``."""
-    query_adata = getattr(cmap, "query", None)
+    """Write projected coordinates into ``query_adata.obsm[key_added]``."""
     if query_adata is None or not hasattr(query_adata, "obsm"):
         raise ValueError(
-            f"Cannot store '{key_added}': CellMapper object has no `.query.obsm`."
+            f"`key_added='{key_added}'` requires `query_adata` (an AnnData-like "
+            "object with `.obsm`)."
         )
     query_adata.obsm[key_added] = embedding

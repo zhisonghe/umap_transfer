@@ -1,12 +1,12 @@
 # umap_transfer
 
-Non-linear projection of query cells onto a fixed reference UMAP from either a fitted [`CellMapper`](https://github.com/quadbio/cellmapper) object or any bipartite weighted adjacency matrix `(n_query, n_ref)`.
+Non-linear projection of query cells onto a fixed reference UMAP from a **bipartite weighted kNN adjacency matrix** paired with either **reference/query `AnnData` objects**, **raw NumPy coordinate arrays**, or (optionally) a `CellMapper` object — with no dependency on `cellmapper`, `anndata`, or `umap-learn`.
 
 ---
 
 ## Motivation
 
-When query and reference cells share a latent space, a common way to transfer a reference 2D UMAP (as used in `cellmapper.map_obsm`) is to take a linear weighted average of each query cell's reference neighbors:
+When query and reference cells share a latent space, a simple way to transfer a reference 2D UMAP is to compute a linear weighted average of each query cell's reference neighbors:
 
 $$y_i = \sum_{j \in \mathcal{N}(i)} M_{ij}\, y_j^{\text{ref}} = \arg\min_{y \in \mathbb{R}^2} \sum_{j \in \mathcal{N}(i)} M_{ij}\, \|y - y_j^{\text{ref}}\|_2^2$$
 
@@ -15,7 +15,42 @@ Because UMAP is highly non-linear, this $L_2$ barycentric projection frequently 
 2. **Non-convex manifold collapse:** On curved, crescent, or ring-shaped populations—or neighborhoods split across disconnected islands—linear averages land in empty interior space.
 3. **Centroid shrinkage:** Averaging over $k$ neighbors compresses variance, pulling query cells toward cluster centers rather than matching the reference density.
 
-`umap_transfer` implements two complementary non-linear projection methods that work directly from a **bipartite weighted kNN graph** (or `CellMapper` object) and **fixed reference UMAP coordinates**, without needing raw latent embeddings or a saved `uwot` / `umap-learn` model.
+`umap_transfer` implements two complementary non-linear projection methods that operate directly on a **bipartite weighted adjacency matrix** `W` of shape `(n_query, n_ref)` and **fixed reference UMAP coordinates**, without needing raw latent embeddings or a saved `uwot` / `umap-learn` model.
+
+---
+
+## Installation
+
+`umap_transfer` requires only **Python 3.9+**, `numpy`, and `scipy` (no hard dependency on `anndata`, `cellmapper`, `numba`, or `umap-learn`).
+
+### From a local clone
+```bash
+git clone <repo-url> umap_transfer
+cd umap_transfer
+
+# Standard install
+pip install .
+
+# Editable (development) install
+pip install -e .
+```
+
+### Directly from GitHub (or with `uv`)
+```bash
+# With pip
+pip install "git+https://github.com/<user>/umap_transfer.git"
+
+# With uv
+uv pip install -e .
+```
+
+### Optional extras
+```bash
+pip install -e ".[fast]"     # numba JIT acceleration for Option 1 (SGD)
+pip install -e ".[umap]"     # umap-learn layout backend for Option 1 (SGD)
+pip install -e ".[anndata]"  # anndata support (duck-typed; works if already installed)
+pip install -e ".[dev]"      # pytest for development
+```
 
 ---
 
@@ -23,7 +58,7 @@ Because UMAP is highly non-linear, this $L_2$ barycentric projection frequently 
 
 ### Option 1 — Bipartite UMAP SGD Layout Optimization (`project_umap_sgd`)
 
-Adapts the out-of-sample layout optimization of `uwot::umap_transform()` and `umap-learn`'s `optimize_layout_euclidean(..., move_other=False)` to operate directly on a precomputed bipartite weighted graph $W$ and fixed reference UMAP $Y_{\text{ref}}$.
+Adapts the out-of-sample layout optimization of `uwot::umap_transform()` and `umap-learn`'s `optimize_layout_euclidean(..., move_other=False)` to operate directly on a precomputed bipartite weighted adjacency matrix $W$ and fixed reference UMAP $Y_{\text{ref}}$.
 
 Each query cell $y_i$ minimizes UMAP's fuzzy cross-entropy while $Y_{\text{ref}}$ stays fixed:
 
@@ -31,13 +66,13 @@ $$\mathcal{L}(y_i) = \sum_{j \in \mathcal{N}(i)} w'_{ij} \log\!\big(1 + a\|y_i -
 
 - **Redescending attraction:** The attractive force magnitude $\frac{2ab\,d^{2b-1}}{1 + a d^{2b}} \sim \frac{2b}{d} \to 0$ as $d \to \infty$, so distant 2D outlier neighbors naturally lose their pull.
 - **Negative-sampling repulsion:** Random repulsion against fixed reference points prevents centroid collapse and preserves the local spread/density of the reference UMAP.
-- **Robust initialization:** Defaults to `init="irls"` (or `"kde_mode"`) rather than linear weighted averaging so cells with split neighborhoods start inside their dominant 2D cluster; also supports initializing from an existing CellMapper-projected UMAP (`init=query_umap` or `init="query_obsm"`).
+- **Robust initialization:** Defaults to `init="irls"` (or `"kde_mode"`) so cells with split neighborhoods start inside their dominant 2D cluster rather than an empty void; also supports initializing from any precomputed query UMAP (`init=query_umap` or `init_obsm_key="X_umap"`).
 - **Row-max normalization:** By default (`weight_norm="row_max"`), each query cell's strongest edge is scaled to `1.0` before computing `epochs_per_sample`, matching UMAP's fuzzy simplicial set scaling.
-- **Backends:** Automatically selects `numba` → `umap-learn` → a vectorized slot-by-slot pure-NumPy implementation (zero extra dependencies required).
+- **Backends:** Automatically selects `numba` → `umap-learn` → a vectorized slot-by-slot pure-NumPy implementation.
 
 ### Option 2 — 2D-Aware Non-Linear Weight Reweighting via IRLS (`project_umap_irls`)
 
-A fast, deterministic, model-free alternative that generalizes `cellmapper`'s weighted average by making the non-linear weight transformation **2D-geometry-aware**. For each query cell independently, it minimizes a robust redescending objective over its reference neighbors via Iteratively Reweighted Least Squares (IRLS):
+A fast, deterministic, model-free alternative that generalizes weighted averaging by making the non-linear weight transformation **2D-geometry-aware**. For each query cell independently, it minimizes a robust redescending objective over its reference neighbors via Iteratively Reweighted Least Squares (IRLS):
 
 $$y_i^{(t+1)} = \frac{\sum_{j \in \mathcal{N}(i)} \tilde{w}_{ij}^{(t)}\, y_j^{\text{ref}}}{\sum_{j \in \mathcal{N}(i)} \tilde{w}_{ij}^{(t)}}$$
 
@@ -66,23 +101,9 @@ Supported kernels (`kernel=...`):
 
 ---
 
-## Installation
-
-Requires Python 3.9+, `numpy`, and `scipy`.
-
-```bash
-pip install -e .
-
-# Optional accelerators / extras:
-pip install -e ".[fast]"   # numba JIT acceleration for Option 1
-pip install -e ".[umap]"   # umap-learn layout backend
-```
-
----
-
 ## Quick Start Examples
 
-### 1. Standalone Runnable Example (Bipartite Weighted Adjacency Matrix)
+### 1. Standalone Runnable Example (Bipartite Weighted Adjacency Matrix + NumPy Array)
 
 ```python
 import numpy as np
@@ -115,28 +136,29 @@ print("Option 1 (SGD): ", res_sgd.embedding[0].round(2))
 print("Detected outlier weight fraction:", round(float(res_irls.diagnostics["outlier_weight_fraction"][0]), 3))
 ```
 
-### 2. Using a `CellMapper` Object Directly
+### 2. Using `ref_adata`, `query_adata`, and a Bipartite Adjacency Matrix `W`
 
 ```python
-from cellmapper import CellMapper
 from umap_transfer import project_umap_sgd, project_umap_irls
 
-# Fit CellMapper in your joint latent space
-cmap = CellMapper(query=adata_query, reference=adata_ref)
-cmap.compute_neighbors(use_rep="X_joint", n_neighbors=30)
-cmap.compute_mapping_matrix(kernel="gauss")
+# W: scipy.sparse matrix (or ndarray) of shape (adata_query.n_obs, adata_ref.n_obs)
+# adata_ref.obsm["X_umap"]: reference 2D UMAP coordinates
 
-# Option 1: Bipartite UMAP SGD (writes result to adata_query.obsm["X_umap_sgd"])
+# Option 1: Bipartite UMAP SGD — stores result in adata_query.obsm["X_umap_sgd"]
 y_sgd = project_umap_sgd(
-    cmap,
-    obsm_key="X_umap",       # reference UMAP key in adata_ref.obsm
+    W,
+    ref_adata=adata_ref,
+    query_adata=adata_query,
+    obsm_key="X_umap",       # key in adata_ref.obsm
     min_dist=0.5,            # use 0.5 for Scanpy UMAPs, 0.1 for uwot/Seurat/umap-learn
     key_added="X_umap_sgd",
 )
 
-# Option 2: Fast 2D-aware Cauchy IRLS (writes result to adata_query.obsm["X_umap_irls"])
+# Option 2: Fast 2D-aware Cauchy IRLS — stores result in adata_query.obsm["X_umap_irls"]
 res_irls = project_umap_irls(
-    cmap,
+    W,
+    ref_adata=adata_ref,
+    query_adata=adata_query,
     obsm_key="X_umap",
     kernel="cauchy",
     key_added="X_umap_irls",
@@ -144,31 +166,54 @@ res_irls = project_umap_irls(
 )
 ```
 
-### 3. Initializing from an Existing CellMapper-Projected UMAP
+### 3. Initializing from an Existing Projected Query UMAP
 
 ```python
-# If you already ran cmap.map_obsm("X_umap"), initialize directly from cmap.query.obsm["X_umap"]:
-y_sgd = project_umap_sgd(cmap, obsm_key="X_umap", init="query_obsm", key_added="X_umap_sgd")
-y_irls = project_umap_irls(cmap, obsm_key="X_umap", init="query_obsm", key_added="X_umap_irls")
+# Initialize from a key already stored in adata_query.obsm (e.g., a linear projection):
+y_sgd = project_umap_sgd(
+    W,
+    ref_adata=adata_ref,
+    query_adata=adata_query,
+    obsm_key="X_umap",
+    init_obsm_key="X_umap_linear",
+    key_added="X_umap_sgd",
+)
 
 # Or pass any precomputed query coordinate array directly:
-y_sgd = project_umap_sgd(W, ref_umap, init=query_umap_cellmapper)
+y_sgd = project_umap_sgd(W, ref_umap, init=query_umap_init)
+y_irls = project_umap_irls(W, ref_umap, init=query_umap_init)
+```
+
+### 4. Optional: Passing a `CellMapper` Object Directly
+
+If you happen to use `cellmapper`, any `CellMapper` object can also be passed directly as `source` (duck-typed, with no `cellmapper` import required):
+
+```python
+y_sgd = project_umap_sgd(cmap, obsm_key="X_umap", key_added="X_umap_sgd")
+y_irls = project_umap_irls(cmap, obsm_key="X_umap", init="query_obsm", key_added="X_umap_irls")
 ```
 
 ---
 
 ## API Reference
 
-### `project_umap(source, ref_umap=None, *, method="sgd", **kwargs)`
+All projection functions accept three input styles interchangeably:
+1. `(W, ref_umap)` — bipartite matrix `(n_query, n_ref)` + reference coordinate array `(n_ref, n_dims)`.
+2. `(W, ref_adata=adata_ref, query_adata=adata_query)` (or `(W, adata_ref, query_adata=adata_query)`) — bipartite matrix + `AnnData` objects.
+3. `(cmap, ...)` — optional `CellMapper`-like object.
+
+### `project_umap(source, ref_umap=None, *, ref_adata=None, query_adata=None, method="sgd", **kwargs)`
 Unified entry point dispatching to `project_umap_sgd` (`method="sgd"`) or `project_umap_irls` (`method="irls"`).
 
-### `project_umap_sgd(source, ref_umap=None, ...)`
+### `project_umap_sgd(source, ref_umap=None, *, ref_adata=None, query_adata=None, ...)`
 Fixed-reference bipartite UMAP SGD layout optimization (Option 1).
 
 | Parameter | Default | Description |
 | :--- | :--- | :--- |
-| `source` | *(required)* | Fitted `CellMapper` object or `(n_query, n_ref)` sparse/dense non-negative matrix. |
-| `ref_umap` | `None` | `(n_ref, n_dims)` reference coordinates. Required for matrix input; read from `source.reference.obsm[obsm_key]` for `CellMapper`. |
+| `source` | *(required)* | `(n_query, n_ref)` sparse/dense non-negative bipartite adjacency matrix (or optional `CellMapper` object). |
+| `ref_umap` | `None` | `(n_ref, n_dims)` reference coordinates or reference `AnnData` object (reads `.obsm[obsm_key]`). |
+| `ref_adata` | `None` | Reference `AnnData` object containing `.obsm[obsm_key]` (alternative to `ref_umap`). |
+| `query_adata` | `None` | Query `AnnData` object (validated against `W.shape[0]`; used by `init="query_obsm"`, `init_obsm_key`, and `key_added`). |
 | `min_dist`, `spread` | `0.1`, `1.0` | UMAP curve hyperparameters used to fit `(a, b)`. Use `min_dist=0.5` for Scanpy reference UMAPs. |
 | `a`, `b` | `None`, `None` | Explicit UMAP curve parameters overriding `(spread, min_dist)`. |
 | `auto_scale` | `False` | Temporarily rescales coordinates to native `spread=1.0` UMAP scale during SGD; useful for rescaled UMAPs (e.g., `[0, 1]` or `[-100, 100]`). |
@@ -176,30 +221,32 @@ Fixed-reference bipartite UMAP SGD layout optimization (Option 1).
 | `learning_rate` | `1.0` | Initial learning rate $\alpha$ (linearly annealed to `0`). |
 | `repulsion_strength` | `1.0` | Repulsive weight $\gamma$ on negative samples. |
 | `negative_sample_rate` | `5.0` | Negative reference samples per positive edge sample. |
-| `init` | `"irls"` | `"irls"`, `"kde_mode"`, `"medoid"`, `"top_neighbor"`, `"weighted_mean"`, `"query_obsm"`, or a `(n_query, n_dims)` array. |
+| `init` | `"irls"` | `"irls"`, `"kde_mode"`, `"medoid"`, `"top_neighbor"`, `"weighted_mean"`, `"query_obsm"`, or any `(n_query, n_dims)` array-like. |
+| `init_obsm_key` | `None` | Key in `query_adata.obsm` to use for initialization (overrides default `init` when set). |
 | `weight_norm` | `"row_max"` | `"row_max"` (scales each row's max edge to `1.0`), `"global_max"`, or `"none"`. |
 | `weight_power` | `1.0` | Optional exponent `w ** weight_power` applied to input weights before optimization. |
 | `backend` | `"auto"` | `"auto"`, `"numba"`, `"umap"`, or `"numpy"`. |
-| `obsm_key` | `"X_umap"` | Key in `reference.obsm` (and `query.obsm` when `init="query_obsm"`). |
-| `key_added` | `None` | If provided with a `CellMapper` input, stores projected coordinates in `source.query.obsm[key_added]`. |
+| `obsm_key` | `"X_umap"` | Key in `ref_adata.obsm` (and default key in `query_adata.obsm` when `init="query_obsm"`). |
+| `key_added` | `None` | Writes projected coordinates to `query_adata.obsm[key_added]` (requires `query_adata`). |
 | `return_details` | `False` | Return a `ProjectionResult` with diagnostics instead of only the `np.ndarray`. |
 | `random_state` | `0` | Seed for reproducible negative sampling and subsampled scale estimation. |
 
-### `project_umap_irls(source, ref_umap=None, ...)`
+### `project_umap_irls(source, ref_umap=None, *, ref_adata=None, query_adata=None, ...)`
 2D-geometry-aware non-linear IRLS projection (Option 2).
 
 | Parameter | Default | Description |
 | :--- | :--- | :--- |
-| `source`, `ref_umap` | *(same as above)* | `CellMapper` object or `(n_query, n_ref)` matrix + `(n_ref, n_dims)` reference coordinates. |
+| `source`, `ref_umap`, `ref_adata`, `query_adata` | *(same as above)* | Bipartite matrix + reference/query inputs. |
 | `kernel` | `"cauchy"` | `"cauchy"`, `"gaussian"`, `"umap"`, or `"l1"`. |
 | `sigma` | `None` | 2D spatial bandwidth; automatically calibrated via `estimate_umap_scale` when `None`. |
 | `sigma_mult` | `2.0` | Multiplier applied to the auto-estimated local scale when `sigma is None`. |
 | `a`, `b` | `None`, `None` | Curve parameters when `kernel="umap"`. |
-| `init` | `"kde_mode"` | `"kde_mode"`, `"medoid"`, `"top_neighbor"`, `"weighted_mean"`, `"query_obsm"`, or a `(n_query, n_dims)` array. |
+| `init` | `"kde_mode"` | `"kde_mode"`, `"medoid"`, `"top_neighbor"`, `"weighted_mean"`, `"query_obsm"`, or any `(n_query, n_dims)` array-like. |
+| `init_obsm_key` | `None` | Key in `query_adata.obsm` to use for initialization. |
 | `max_iter`, `tol` | `25`, `1e-4` | Maximum IRLS iterations and relative convergence tolerance (`tol * sigma`). |
 | `weight_power` | `1.0` | Optional exponent applied to input weights before IRLS. |
 | `batch_size` | `2048` | Query cell batch size for bounded-memory vectorized execution. |
-| `obsm_key`, `key_added` | `"X_umap"`, `None` | Keys for reading/writing on `CellMapper` `AnnData` objects. |
+| `obsm_key`, `key_added` | `"X_umap"`, `None` | Keys for reading from `ref_adata.obsm` and writing to `query_adata.obsm`. |
 | `return_details` | `False` | Return a `ProjectionResult` including `effective_weights` and `diagnostics`. |
 
 ### `ProjectionResult`
@@ -216,11 +263,11 @@ Dataclass returned when `return_details=True`:
   - `effective_n_neighbors`: Inverse Simpson index $1 / \sum_j m_{ij}^2$ of surviving weights.
 
 ### Helper Functions
-- `extract_bipartite_inputs(source, ref_umap=None, ...)` — validates and normalizes a `CellMapper` or matrix input into `(W, ref_coords, cmap_obj)`.
+- `extract_bipartite_inputs(source, ref_umap=None, *, ref_adata=None, query_adata=None, ...)` — validates and normalizes inputs into `(W, ref_coords, query_adata)`.
 - `estimate_umap_scale(ref_umap, W=None, ...)` — scale-invariant 2D neighborhood bandwidth estimator.
 - `initialize_query_embedding(W, ref_umap, ...)` — standalone robust initializer (`"kde_mode"`, `"medoid"`, `"top_neighbor"`, `"weighted_mean"`).
 - `find_ab_params(spread=1.0, min_dist=0.1)` — UMAP `(a, b)` curve fitter matching `umap-learn` and `uwot`.
-- `linear_weighted_average(W, ref_umap)` — standard CellMapper-style barycentric baseline.
+- `linear_weighted_average(W, ref_umap)` — standard barycentric baseline.
 - `compute_projection_diagnostics(W, ref_umap, projected, ...)` — computes diagnostic metrics for any projected embedding.
 
 ---

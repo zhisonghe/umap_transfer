@@ -12,10 +12,10 @@ from .io import (
     compute_projection_diagnostics,
     estimate_umap_scale,
     extract_bipartite_inputs,
-    extract_query_umap_from_cellmapper,
+    extract_query_embedding_from_adata,
     linear_weighted_average,
     pack_csr_batch,
-    store_in_cellmapper,
+    store_in_query_adata,
 )
 
 
@@ -245,14 +245,17 @@ def _compute_irls_weights(
 
 def project_umap_irls(
     source: Any,
-    ref_umap: Optional[np.ndarray] = None,
+    ref_umap: Optional[Any] = None,
     *,
+    ref_adata: Optional[Any] = None,
+    query_adata: Optional[Any] = None,
     kernel: KernelType = "cauchy",
     sigma: Optional[float] = None,
     sigma_mult: float = 2.0,
     a: Optional[float] = None,
     b: Optional[float] = None,
     init: InitType = "kde_mode",
+    init_obsm_key: Optional[str] = None,
     max_iter: int = 25,
     tol: float = 1e-4,
     weight_power: float = 1.0,
@@ -273,13 +276,18 @@ def project_umap_irls(
 
     Parameters
     ----------
-    source : CellMapper or scipy.sparse.spmatrix or np.ndarray
-        A fitted ``CellMapper`` object or a ``(n_query, n_ref)`` bipartite weighted
-        adjacency matrix.
-    ref_umap : np.ndarray, optional
-        Reference UMAP coordinates of shape ``(n_ref, n_dims)``. Required if
-        ``source`` is a matrix; automatically read from ``source.reference.obsm[obsm_key]``
-        if ``source`` is a ``CellMapper`` object.
+    source : scipy.sparse.spmatrix or np.ndarray or CellMapper
+        A ``(n_query, n_ref)`` bipartite weighted adjacency matrix (or optionally a
+        fitted ``CellMapper``-like object).
+    ref_umap : np.ndarray or AnnData, optional
+        Reference UMAP coordinates of shape ``(n_ref, n_dims)``, or a reference
+        ``AnnData`` object (reads ``.obsm[obsm_key]``). Alternative to ``ref_adata``.
+    ref_adata : AnnData, optional
+        Reference ``AnnData`` object containing ``.obsm[obsm_key]``.
+    query_adata : AnnData, optional
+        Query ``AnnData`` object. Used for validating ``n_obs``, reading initial
+        coordinates when ``init="query_obsm"`` or ``init_obsm_key`` is set, and
+        storing results in ``query_adata.obsm[key_added]``.
     kernel : {"cauchy", "gaussian", "umap", "l1"}, default="cauchy"
         Robust kernel defining the 2D-aware weight transformation:
         - ``"cauchy"``: ``w_ij / (1 + d_ij^2 / sigma^2)`` (t-UMAP attractive loss).
@@ -294,9 +302,14 @@ def project_umap_irls(
     a, b : float, optional
         Curve parameters for ``kernel="umap"``. If omitted, ``b=0.9`` and
         ``a = 1.0 / (sigma ** (2 * b))``.
-    init : {"kde_mode", "medoid", "top_neighbor", "weighted_mean"} or np.ndarray, default="kde_mode"
+    init : {"kde_mode", "medoid", "top_neighbor", "weighted_mean", "query_obsm"} or array-like, default="kde_mode"
         Initialization strategy. ``"kde_mode"`` locks onto the dominant 2D cluster
-        among each cell's neighbors before IRLS refinement.
+        among each cell's neighbors before IRLS refinement. ``"query_obsm"`` reads
+        initial coordinates from ``query_adata.obsm[init_obsm_key or obsm_key]``.
+    init_obsm_key : str, optional
+        Key in ``query_adata.obsm`` containing initial query coordinates (e.g., an
+        existing linear projection). Setting this automatically initializes from
+        ``query_adata.obsm[init_obsm_key]`` unless an array is passed to ``init``.
     max_iter : int, default=25
         Maximum number of IRLS iterations per batch.
     tol : float, default=1e-4
@@ -308,12 +321,12 @@ def project_umap_irls(
     max_init_neighbors : int, default=256
         Neighbor cap for O(k^2) pairwise density evaluation during initialization.
     obsm_key : str, default="X_umap"
-        Key in ``reference.obsm`` when ``source`` is a ``CellMapper`` object.
+        Key in ``ref_adata.obsm`` (and default key in ``query_adata.obsm`` when
+        ``init="query_obsm"``).
     matrix_attr : str, optional
-        Explicit attribute name on a ``CellMapper`` object holding the matrix.
+        Explicit attribute name when extracting the matrix from a wrapper object.
     key_added : str, optional
-        If ``source`` is a ``CellMapper`` object and ``key_added`` is provided,
-        writes the projected coordinates to ``source.query.obsm[key_added]``.
+        If provided, writes projected coordinates to ``query_adata.obsm[key_added]``.
     return_details : bool, default=False
         If ``True``, return a :class:`ProjectionResult` including the final
         2D-reweighted sparse matrix ``effective_weights`` and per-cell diagnostics.
@@ -329,13 +342,20 @@ def project_umap_irls(
     if max_iter < 0:
         raise ValueError(f"`max_iter` must be non-negative, got {max_iter}.")
 
-    W, ref_coords, cmap_obj = extract_bipartite_inputs(
+    W, ref_coords, resolved_query_adata = extract_bipartite_inputs(
         source,
         ref_umap,
+        ref_adata=ref_adata,
+        query_adata=query_adata,
         obsm_key=obsm_key,
         matrix_attr=matrix_attr,
         weight_power=weight_power,
     )
+    if key_added is not None and resolved_query_adata is None:
+        raise ValueError(
+            f"`key_added='{key_added}'` requires `query_adata` (or a CellMapper object with `.query`)."
+        )
+
     n_query, n_ref = W.shape
     n_dims = ref_coords.shape[1]
 
@@ -356,13 +376,13 @@ def project_umap_irls(
     tol_abs = tol * sigma_val
 
     init_resolved: Any = init
-    if isinstance(init, str) and init == "query_obsm":
-        if cmap_obj is None:
-            raise ValueError(
-                "`init='query_obsm'` requires a CellMapper object as `source`. "
-                "When passing a matrix, supply the array directly via `init=query_umap`."
-            )
-        init_resolved = extract_query_umap_from_cellmapper(cmap_obj, obsm_key=obsm_key)
+    if (isinstance(init, str) and init == "query_obsm") or (
+        init_obsm_key is not None and isinstance(init, str)
+    ):
+        q_key = init_obsm_key if init_obsm_key is not None else obsm_key
+        init_resolved = extract_query_embedding_from_adata(
+            resolved_query_adata, obsm_key=q_key
+        )
 
     y_init = initialize_query_embedding(
         W,
@@ -429,8 +449,8 @@ def project_umap_irls(
 
         projected[start:end][valid] = y_curr
 
-    if key_added is not None and cmap_obj is not None:
-        store_in_cellmapper(cmap_obj, projected, key_added)
+    if key_added is not None:
+        store_in_query_adata(resolved_query_adata, projected, key_added)
 
     if not return_details:
         return projected

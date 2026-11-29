@@ -14,9 +14,9 @@ from .io import (
     compute_projection_diagnostics,
     estimate_umap_scale,
     extract_bipartite_inputs,
-    extract_query_umap_from_cellmapper,
+    extract_query_embedding_from_adata,
     pack_csr_batch,
-    store_in_cellmapper,
+    store_in_query_adata,
 )
 from .irls import initialize_query_embedding, project_umap_irls
 
@@ -386,8 +386,10 @@ def _try_optimize_bipartite_umap(
 
 def project_umap_sgd(
     source: Any,
-    ref_umap: Optional[np.ndarray] = None,
+    ref_umap: Optional[Any] = None,
     *,
+    ref_adata: Optional[Any] = None,
+    query_adata: Optional[Any] = None,
     min_dist: float = 0.1,
     spread: float = 1.0,
     a: Optional[float] = None,
@@ -399,6 +401,7 @@ def project_umap_sgd(
     negative_sample_rate: float = 5.0,
     clip_value: float = 4.0,
     init: SGDInitType = "irls",
+    init_obsm_key: Optional[str] = None,
     init_sigma: Optional[float] = None,
     init_kernel: Literal["cauchy", "gaussian", "umap", "l1"] = "cauchy",
     weight_norm: WeightNormType = "row_max",
@@ -415,8 +418,9 @@ def project_umap_sgd(
 
     Adapts the out-of-sample layout optimization of ``uwot::umap_transform()`` and
     ``umap-learn``'s ``.transform()`` to operate directly on a precomputed bipartite
-    weighted adjacency matrix (or ``CellMapper`` object) and fixed reference UMAP
-    coordinates — without requiring raw latent vectors or a saved UMAP model.
+    weighted adjacency matrix and fixed reference UMAP coordinates (passed as arrays,
+    ``AnnData`` objects, or optionally a ``CellMapper`` object) — without requiring
+    raw latent vectors or a saved UMAP model.
 
     Compared to stock ``umap_transform``, defaults to robust mode-seeking initialization
     (``init="irls"`` or ``"kde_mode"``) so query cells with outlier or split neighbors
@@ -424,13 +428,18 @@ def project_umap_sgd(
 
     Parameters
     ----------
-    source : CellMapper or scipy.sparse.spmatrix or np.ndarray
-        A fitted ``CellMapper`` object or a ``(n_query, n_ref)`` bipartite weighted
-        adjacency matrix.
-    ref_umap : np.ndarray, optional
-        Reference UMAP coordinates of shape ``(n_ref, n_dims)``. Required when
-        ``source`` is a matrix; automatically read from ``source.reference.obsm[obsm_key]``
-        when ``source`` is a ``CellMapper`` object.
+    source : scipy.sparse.spmatrix or np.ndarray or CellMapper
+        A ``(n_query, n_ref)`` bipartite weighted adjacency matrix (or optionally a
+        fitted ``CellMapper``-like object).
+    ref_umap : np.ndarray or AnnData, optional
+        Reference UMAP coordinates of shape ``(n_ref, n_dims)``, or a reference
+        ``AnnData`` object (reads ``.obsm[obsm_key]``). Alternative to ``ref_adata``.
+    ref_adata : AnnData, optional
+        Reference ``AnnData`` object containing ``.obsm[obsm_key]``.
+    query_adata : AnnData, optional
+        Query ``AnnData`` object. Used for validating ``n_obs``, reading initial
+        coordinates when ``init="query_obsm"`` or ``init_obsm_key`` is set, and
+        storing results in ``query_adata.obsm[key_added]``.
     min_dist : float, default=0.1
         UMAP ``min_dist`` parameter used to fit ``(a, b)``. Match the reference UMAP
         setting (typically ``0.1`` for ``uwot``/``umap-learn``, ``0.5`` for Scanpy).
@@ -454,8 +463,13 @@ def project_umap_sgd(
         Number of random reference negative samples per positive edge sample.
     clip_value : float, default=4.0
         Per-coordinate gradient clipping bound (UMAP default is ``4.0``).
-    init : {"irls", "kde_mode", "medoid", "top_neighbor", "weighted_mean"} or np.ndarray, default="irls"
-        Initialization strategy before SGD refinement.
+    init : {"irls", "kde_mode", "medoid", "top_neighbor", "weighted_mean", "query_obsm"} or array-like, default="irls"
+        Initialization strategy before SGD refinement. ``"query_obsm"`` reads initial
+        coordinates from ``query_adata.obsm[init_obsm_key or obsm_key]``.
+    init_obsm_key : str, optional
+        Key in ``query_adata.obsm`` containing initial query coordinates (e.g., an
+        existing linear projection). Setting this automatically initializes from
+        ``query_adata.obsm[init_obsm_key]`` unless an array is passed to ``init``.
     init_sigma : float, optional
         Spatial bandwidth used for ``init="irls"`` or ``init="kde_mode"``. Estimated
         automatically if ``None``.
@@ -473,12 +487,12 @@ def project_umap_sgd(
     batch_size : int, default=4096
         Query batch size used by the pure-NumPy backend and initialization.
     obsm_key : str, default="X_umap"
-        Key in ``reference.obsm`` when ``source`` is a ``CellMapper`` object.
+        Key in ``ref_adata.obsm`` (and default key in ``query_adata.obsm`` when
+        ``init="query_obsm"``).
     matrix_attr : str, optional
-        Explicit attribute name on a ``CellMapper`` object holding the matrix.
+        Explicit attribute name when extracting the matrix from a wrapper object.
     key_added : str, optional
-        If ``source`` is a ``CellMapper`` object and ``key_added`` is provided,
-        writes the projected coordinates to ``source.query.obsm[key_added]``.
+        If provided, writes projected coordinates to ``query_adata.obsm[key_added]``.
     return_details : bool, default=False
         If ``True``, return a :class:`ProjectionResult` with diagnostics.
     random_state : int, optional
@@ -497,13 +511,19 @@ def project_umap_sgd(
             f"`negative_sample_rate` must be positive, got {negative_sample_rate}."
         )
 
-    W, ref_coords, cmap_obj = extract_bipartite_inputs(
+    W, ref_coords, resolved_query_adata = extract_bipartite_inputs(
         source,
         ref_umap,
+        ref_adata=ref_adata,
+        query_adata=query_adata,
         obsm_key=obsm_key,
         matrix_attr=matrix_attr,
         weight_power=weight_power,
     )
+    if key_added is not None and resolved_query_adata is None:
+        raise ValueError(
+            f"`key_added='{key_added}'` requires `query_adata` (or a CellMapper object with `.query`)."
+        )
 
     sigma_val = (
         float(init_sigma)
@@ -519,7 +539,23 @@ def project_umap_sgd(
         a_val, b_val = float(a), float(b)
 
     # 1. Initialize query coordinates
-    if isinstance(init, str) and init == "irls":
+    use_query_obsm = (isinstance(init, str) and init == "query_obsm") or (
+        init_obsm_key is not None and isinstance(init, str)
+    )
+    if use_query_obsm:
+        q_key = init_obsm_key if init_obsm_key is not None else obsm_key
+        init_resolved = extract_query_embedding_from_adata(
+            resolved_query_adata, obsm_key=q_key
+        )
+        y_init = initialize_query_embedding(
+            W,
+            ref_coords,
+            init=init_resolved,
+            sigma=sigma_val,
+            kernel=init_kernel,
+            batch_size=min(batch_size, 2048),
+        )
+    elif isinstance(init, str) and init == "irls":
         y_init = project_umap_irls(
             W,
             ref_coords,
@@ -532,20 +568,10 @@ def project_umap_sgd(
             random_state=random_state,
         )
     else:
-        init_resolved: Any = init
-        if isinstance(init, str) and init == "query_obsm":
-            if cmap_obj is None:
-                raise ValueError(
-                    "`init='query_obsm'` requires a CellMapper object as `source`. "
-                    "When passing a matrix, supply the array directly via `init=query_umap`."
-                )
-            init_resolved = extract_query_umap_from_cellmapper(
-                cmap_obj, obsm_key=obsm_key
-            )
         y_init = initialize_query_embedding(
             W,
             ref_coords,
-            init=init_resolved,
+            init=init,
             sigma=sigma_val,
             kernel=init_kernel,
             batch_size=min(batch_size, 2048),
@@ -680,8 +706,8 @@ def project_umap_sgd(
     if np.any(empty_rows):
         projected[empty_rows] = np.nan
 
-    if key_added is not None and cmap_obj is not None:
-        store_in_cellmapper(cmap_obj, projected, key_added)
+    if key_added is not None:
+        store_in_query_adata(resolved_query_adata, projected, key_added)
 
     if not return_details:
         return projected
