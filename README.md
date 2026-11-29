@@ -304,3 +304,11 @@ ruff check umap_transfer tests examples
 # Run synthetic failure-mode benchmark
 python examples/benchmark_demo.py
 ```
+
+---
+
+## Further Documentation
+
+- [Principles of `umap_transfer`](docs/principles.md) — intuitive plain-language guide for analysts alongside the full mathematical and algorithmic foundations for experts.
+- [Interaction Log & Implementation History](docs/interaction_and_history.md) — chronological record of the design discussion, dual-subagent code review, and commit-by-commit implementation and fixing history.
+
