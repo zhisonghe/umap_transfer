@@ -36,20 +36,6 @@ Because a weight-only formula never looks at the **2D UMAP positions** of the ne
 
 Both methods in `umap_transfer` look at **both** the latent-space neighbor weights **and** where those neighbors actually live on the 2D reference UMAP.
 
-#### Option 2 — 2D-Aware Robust Reweighting (`project_umap_irls`)
-*Think of this as "smart voting in 2D space."*
-
-1. **Find the dominant 2D neighborhood first (`init="kde_mode"`):**
-   Before averaging anything, look at the 2D positions of a query cell's $k$ reference neighbors and ask: *"Where is the densest concentration of my neighbor weight on the 2D map?"* Even if neighbors are split 60%/40% across two islands, the cell starts firmly inside the 60% island rather than in the empty gap between them.
-2. **Automatically downweight faraway 2D outliers (IRLS):**
-   Now update the cell's 2D position iteratively. At each step, any neighbor that is close in 2D keeps its full latent weight, while any neighbor that sits far away in 2D gets its weight smoothly reduced toward **zero**.
-   - With `kernel="cauchy"` (default), distant outliers fade away gently and reliably (matching the attractive half of UMAP).
-   - With `kernel="gaussian"` (Mean-Shift), distant outliers are cut off even more sharply.
-   - With `kernel="l1"`, the cell moves to the exact 2D weighted geometric median (no bandwidth parameter needed).
-3. **Result:** Fast (milliseconds for tens of thousands of cells), deterministic, never drops cells into empty space, and returns the **cleaned weight matrix** (`effective_weights`) showing which neighbors actually contributed.
-
-*Trade-off:* Because Option 2 only pulls query cells toward their neighbors (with no push apart), query points can still slightly tighten toward local peaks inside dense clusters.
-
 #### Option 1 — Bipartite UMAP SGD (`project_umap_sgd`)
 *Think of this as "running `uwot::umap_transform()` directly on your neighbor graph."*
 
@@ -60,7 +46,21 @@ When you run `uwot::umap_transform()` in R or `umap.transform()` in Python, the 
 2. **Gentle repulsion ("personal space"):**
    Randomly sampled reference cells gently push the query cell away. This stops query cells from piling up on top of cluster centers and lets them spread out to match the natural density and silhouette of the reference UMAP.
 
-`project_umap_sgd` runs this exact UMAP layout optimization directly from your bipartite weighted graph and reference UMAP—without needing raw latent features or a saved `uwot`/`umap-learn` model—and upgrades the starting guess from linear averaging to Option 2's mode-seeking initialization so cells never get stranded in empty space.
+`project_umap_sgd` runs this exact UMAP layout optimization directly from your bipartite weighted graph and reference UMAP—without needing raw latent features or a saved `uwot`/`umap-learn` model—and upgrades the starting guess from linear averaging to mode-seeking initialization (described in Option 2 below) so cells never get stranded in empty space.
+
+#### Option 2 — 2D-Aware Robust Reweighting (`project_umap_irls`)
+*Think of this as "smart voting in 2D space" — a fast, deterministic alternative when you don't need full SGD.*
+
+1. **Find the dominant 2D neighborhood first (`init="kde_mode"`):**
+   Before averaging anything, look at the 2D positions of a query cell's $k$ reference neighbors and ask: *"Where is the densest concentration of my neighbor weight on the 2D map?"* Even if neighbors are split 60%/40% across two islands, the cell starts firmly inside the 60% island rather than in the empty gap between them.
+2. **Automatically downweight faraway 2D outliers (IRLS):**
+   Now update the cell's 2D position iteratively. At each step, any neighbor that is close in 2D keeps its full latent weight, while any neighbor that sits far away in 2D gets its weight smoothly reduced toward **zero**.
+   - With `kernel="cauchy"` (default), distant outliers fade away gently and reliably (matching the attractive half of UMAP).
+   - With `kernel="gaussian"` (Mean-Shift), distant outliers are cut off even more sharply.
+   - With `kernel="l1"`, the cell moves to the exact 2D weighted geometric median (no bandwidth parameter needed).
+3. **Result:** Fast (milliseconds for tens of thousands of cells), never drops cells into empty space, and returns the **cleaned weight matrix** (`effective_weights`) showing which neighbors actually contributed.
+
+*Trade-off:* Because Option 2 keeps only the attractive pull (without Option 1's negative-sampling repulsion), query points can still slightly tighten toward local peaks inside dense clusters.
 
 ### Practical Guide: Which Method & Settings Should I Choose?
 
@@ -103,9 +103,42 @@ Moreover, any 2D-blind reweighting $w_{ij} \mapsto f(w_{ij})$ leaves the loss qu
 
 ---
 
+### Option 1: Fixed-Reference Bipartite UMAP SGD (`project_umap_sgd`)
+
+Option 1 optimizes the **full UMAP bipartite fuzzy cross-entropy** holding $Y_{\text{ref}}$ fixed (`move_other = False`):
+
+$$\mathcal{L}_{\text{UMAP}}(y_i) = \sum_{j \in \mathcal{N}(i)} w'_{ij} \log\!\big(1 + a \|y_i - y_j^{\text{ref}}\|_2^{2b}\big) + \gamma \sum_{k \sim \mathcal{U}(1..N_{\text{ref}})} \log\!\left(1 + \frac{1}{a \|y_i - y_k^{\text{ref}}\|_2^{2b}}\right)$$
+
+where $(a, b)$ are fitted to `(spread, min_dist)` via non-linear least squares (`find_ab_params`) matching `umap-learn` and `uwot`:
+- Default `uwot` / `umap-learn` (`spread=1.0, min_dist=0.1`): $a \approx 1.577, b \approx 0.895$.
+- Default Scanpy (`spread=1.0, min_dist=0.5`): $a \approx 0.583, b \approx 1.334$.
+
+#### Gradient Updates & Redescending + Repulsive Balance
+For an active bipartite edge $(i, j)$ at epoch $t \in \{1, \dots, T\}$ with annealed step size $\alpha_t = \alpha_0 (1 - (t - 1)/T)$:
+- **Attractive update** (updating only $y_i$):
+  $$g_{\text{attr}} = \operatorname{clip}\!\left(\frac{-2 a b\, d_{ij}^{2b-2}}{1 + a d_{ij}^{2b}}(y_i - y_j^{\text{ref}}),\; [-c, c]\right), \qquad y_i \leftarrow y_i + \alpha_t g_{\text{attr}}$$
+  The force magnitude $\frac{2ab\, d^{2b-1}}{1 + a d^{2b}} \sim \frac{2b}{d} \to 0$ as $d \to \infty$ provides built-in redescending outlier resistance.
+- **Repulsive updates** (`negative_sample_rate` random reference points $k$ per positive edge):
+  $$g_{\text{rep}} = \operatorname{clip}\!\left(\frac{2 \gamma b}{(0.001 + d_{ik}^2)(1 + a d_{ik}^{2b})}(y_i - y_k^{\text{ref}}),\; [-c, c]\right), \qquad y_i \leftarrow y_i + \alpha_t g_{\text{rep}}$$
+  Repulsion counteracts centroid shrinkage and reproduces the local density and spread of $Y_{\text{ref}}$.
+
+#### Critical Implementation Details
+1. **Weight normalization (`weight_norm`):**
+   - `"row_max"` (default): Scales each row by $\max_m w_{im}$ so every query cell's strongest neighbor has weight $1.0$, matching UMAP's fuzzy simplicial set normalization ($\mu_i(j_{\text{nn1}}) = 1.0$) and preventing cells with flatter weight distributions from being starved of SGD steps.
+   - `"global_max"`: Scales globally by $\max_{i,j} w_{ij}$.
+   - `"none"`: Treats raw weights as probabilities already in $(0, 1]$ without rescaling by the global max.
+2. **1-indexed epoch schedule & active-edge filtering:**
+   Edges with $n_{\text{samples}} = T \cdot w'_{ij} \ge 1$ receive `epochs_per_sample` $= T / n_{\text{samples}} \in [1, T]$; edges below $1.0$ (including underflowing weights) are masked out (`-1.0`) and never fired. Using 1-indexed epochs $t = 1, \dots, T$ with `next_neg = 0` ensures `n_epochs=1` performs a full update pass and `negative_sample_rate < 1` never produces negative counts.
+3. **Race-free vectorized pure-NumPy SGD:**
+   Because $Y_{\text{ref}}$ is frozen, query cells are mutually independent. Packing adaptive batches into `(B, k_batch)` neighbor slots and iterating over shuffled slot indices `0 .. k_batch - 1` updates all active query cells simultaneously with direct indexing (zero `np.add.at` contention) while preserving exact per-cell sequential SGD semantics. When `numba` or `umap-learn` is installed, `_dispatch_sgd_backend` transparently uses a module-level cached `@numba.njit` kernel (with per-epoch edge shuffling) or `umap.layouts.optimize_layout_euclidean(..., move_other=False)`.
+4. **Scale invariance (`estimate_umap_scale` & `auto_scale`):**
+   `estimate_umap_scale` combines the median reference $k$-NN 2D spacing (`cKDTree`) with the vectorized median-of-medians intra-neighborhood 2D radius of query cells (excluding anchor self-distance `0.0`). With `auto_scale=True`, coordinates are divided by $s = \max(\text{base\_scale} / (0.5 \cdot \text{spread}), 10^{-12})$ during SGD and rescaled back afterward, making SGD invariant to arbitrary global rescaling of $Y_{\text{ref}}$.
+
+---
+
 ### Option 2: 2D-Aware Redescending M-Estimation & IRLS (`project_umap_irls`)
 
-Option 2 replaces the quadratic loss with a robust radial loss $\ell(d_{ij})$ in embedding space, solving for each query cell $i$ independently:
+Option 2 drops the stochastic repulsive term and isolates the **attractive robust M-estimation problem** in embedding space, solving for each query cell $i$ independently:
 
 $$y_i^* = \arg\min_{y \in \mathbb{R}^D} \sum_{j \in \mathcal{N}(i)} w_{ij}\, \ell\!\left(\|y - y_j^{\text{ref}}\|_2\right)$$
 
@@ -140,44 +173,11 @@ Whenever $\phi(u)$ is **concave** in $u = d^2$ on $[0, \infty)$, the tangent hyp
      If $r \le \eta$, $y$ satisfies $0 \in \partial \mathcal{L}_{L_1}(y)$ and is the **exact** global geometric median; otherwise the modified step $y_{\text{next}} = (1 - \eta/r) T(y) + (\eta/r) y$ provably escapes the vertex and monotonically decreases $\mathcal{L}_{L_1}$.
 
 #### Non-Convexity & Mode-Seeking Initialization (`"kde_mode"`)
-Because redescending objectives (Cauchy, Gaussian, UMAP) are non-convex in $y$, starting at the linear weighted mean can place an iterate near a saddle point in empty space between two split clusters. Initializing at the discrete neighbor maximizing weighted 2D kernel density:
+Because redescending objectives (both Option 1's UMAP cross-entropy and Option 2's Cauchy/Gaussian/UMAP losses) are non-convex in $y$, starting at the linear weighted mean can place an iterate near a saddle point in empty space between two split clusters. Initializing at the discrete neighbor maximizing weighted 2D kernel density:
 
 $$j^* = \arg\max_{j \in \mathcal{N}(i)} \sum_{m \in \mathcal{N}(i)} w_{im} K_\sigma\!\big(y_j^{\text{ref}}, y_m^{\text{ref}}\big), \qquad y_i^{(0)} = y_{j^*}^{\text{ref}}$$
 
-places every query cell inside the basin of attraction of its dominant 2D neighbor mode before IRLS refinement. Pairwise squared distances are computed via centered Gram matrices (sub-chunked to cap peak memory at ~64 MB without materializing a 4D `(m, k, k, D)` tensor).
-
----
-
-### Option 1: Fixed-Reference Bipartite UMAP SGD (`project_umap_sgd`)
-
-Option 2 omits UMAP's repulsive term, so projected cells still experience mild contraction toward local modes. Option 1 optimizes the **full UMAP bipartite cross-entropy** holding $Y_{\text{ref}}$ fixed (`move_other = False`):
-
-$$\mathcal{L}_{\text{UMAP}}(y_i) = \sum_{j \in \mathcal{N}(i)} w'_{ij} \log\!\big(1 + a \|y_i - y_j^{\text{ref}}\|_2^{2b}\big) + \gamma \sum_{k \sim \mathcal{U}(1..N_{\text{ref}})} \log\!\left(1 + \frac{1}{a \|y_i - y_k^{\text{ref}}\|_2^{2b}}\right)$$
-
-where $(a, b)$ are fitted to `(spread, min_dist)` via non-linear least squares (`find_ab_params`) matching `umap-learn` and `uwot`:
-- Default `uwot` / `umap-learn` (`spread=1.0, min_dist=0.1`): $a \approx 1.577, b \approx 0.895$.
-- Default Scanpy (`spread=1.0, min_dist=0.5`): $a \approx 0.583, b \approx 1.334$.
-
-#### Gradient Updates & Redescending + Repulsive Balance
-For an active bipartite edge $(i, j)$ at epoch $t \in \{1, \dots, T\}$ with annealed step size $\alpha_t = \alpha_0 (1 - (t - 1)/T)$:
-- **Attractive update** (updating only $y_i$):
-  $$g_{\text{attr}} = \operatorname{clip}\!\left(\frac{-2 a b\, d_{ij}^{2b-2}}{1 + a d_{ij}^{2b}}(y_i - y_j^{\text{ref}}),\; [-c, c]\right), \qquad y_i \leftarrow y_i + \alpha_t g_{\text{attr}}$$
-  The force magnitude $\frac{2ab\, d^{2b-1}}{1 + a d^{2b}} \sim \frac{2b}{d} \to 0$ as $d \to \infty$ provides built-in redescending outlier resistance.
-- **Repulsive updates** (`negative_sample_rate` random reference points $k$ per positive edge):
-  $$g_{\text{rep}} = \operatorname{clip}\!\left(\frac{2 \gamma b}{(0.001 + d_{ik}^2)(1 + a d_{ik}^{2b})}(y_i - y_k^{\text{ref}}),\; [-c, c]\right), \qquad y_i \leftarrow y_i + \alpha_t g_{\text{rep}}$$
-  Repulsion counteracts centroid shrinkage and reproduces the local density and spread of $Y_{\text{ref}}$.
-
-#### Critical Implementation Details
-1. **Weight normalization (`weight_norm`):**
-   - `"row_max"` (default): Scales each row by $\max_m w_{im}$ so every query cell's strongest neighbor has weight $1.0$, matching UMAP's fuzzy simplicial set normalization ($\mu_i(j_{\text{nn1}}) = 1.0$) and preventing cells with flatter weight distributions from being starved of SGD steps.
-   - `"global_max"`: Scales globally by $\max_{i,j} w_{ij}$.
-   - `"none"`: Treats raw weights as probabilities already in $(0, 1]$ without rescaling by the global max.
-2. **1-indexed epoch schedule & active-edge filtering:**
-   Edges with $n_{\text{samples}} = T \cdot w'_{ij} \ge 1$ receive `epochs_per_sample` $= T / n_{\text{samples}} \in [1, T]$; edges below $1.0$ (including underflowing weights) are masked out (`-1.0`) and never fired. Using 1-indexed epochs $t = 1, \dots, T$ with `next_neg = 0` ensures `n_epochs=1` performs a full update pass and `negative_sample_rate < 1` never produces negative counts.
-3. **Race-free vectorized pure-NumPy SGD:**
-   Because $Y_{\text{ref}}$ is frozen, query cells are mutually independent. Packing adaptive batches into `(B, k_batch)` neighbor slots and iterating over shuffled slot indices `0 .. k_batch - 1` updates all active query cells simultaneously with direct indexing (zero `np.add.at` contention) while preserving exact per-cell sequential SGD semantics. When `numba` or `umap-learn` is installed, `_dispatch_sgd_backend` transparently uses a module-level cached `@numba.njit` kernel (with per-epoch edge shuffling) or `umap.layouts.optimize_layout_euclidean(..., move_other=False)`.
-4. **Scale invariance (`estimate_umap_scale` & `auto_scale`):**
-   `estimate_umap_scale` combines the median reference $k$-NN 2D spacing (`cKDTree`) with the vectorized median-of-medians intra-neighborhood 2D radius of query cells (excluding anchor self-distance `0.0`). For Option 2, this directly sets $\sigma$. For Option 1 with `auto_scale=True`, coordinates are divided by $s = \max(\text{base\_scale} / (0.5 \cdot \text{spread}), 10^{-12})$ during SGD and rescaled back afterward, making SGD invariant to arbitrary global rescaling of $Y_{\text{ref}}$.
+places every query cell inside the basin of attraction of its dominant 2D neighbor mode before IRLS or SGD refinement. Pairwise squared distances are computed via centered Gram matrices (sub-chunked to cap peak memory at ~64 MB without materializing a 4D `(m, k, k, D)` tensor).
 
 ---
 
@@ -186,6 +186,6 @@ For an active bipartite edge $(i, j)$ at epoch $t \in \{1, \dots, T\}$ with anne
 | Method | 2D Loss / Dynamics | Influence Function $\psi(d)$ | Outlier Breakdown | Spread Preservation | Complexity / Cell |
 | :--- | :--- | :--- | :---: | :---: | :--- |
 | Linear average | $\sum w_{ij} d_{ij}^2$ | $\propto d$ (unbounded) | 0% | Shrinks ($\sim 1/k_{\text{eff}}$) | $O(kD)$ |
-| Option 2 (`l1`) | $\sum w_{ij} d_{ij}$ | Bounded ($1$) | 50% | Slight shrinkage | $O(T_{\text{IRLS}} kD)$ |
-| Option 2 (`cauchy` / `gaussian`) | $\sum w_{ij} \phi(d_{ij}^2)$ | Redescending ($\to 0$) | High (mode-locked) | Slight shrinkage | $O(T_{\text{IRLS}} kD)$ |
 | **Option 1 (`sgd`)** | UMAP bipartite cross-entropy | Redescending + repulsion | High (mode-locked) | **Preserves ref spread** | $O(T_{\text{SGD}} k (1 + n_{\text{neg}}) D)$ |
+| Option 2 (`cauchy` / `gaussian`) | $\sum w_{ij} \phi(d_{ij}^2)$ | Redescending ($\to 0$) | High (mode-locked) | Slight shrinkage | $O(T_{\text{IRLS}} kD)$ |
+| Option 2 (`l1`) | $\sum w_{ij} d_{ij}$ | Bounded ($1$) | 50% | Slight shrinkage | $O(T_{\text{IRLS}} kD)$ |
