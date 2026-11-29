@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import time
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from .io import (
     estimate_umap_scale,
     extract_bipartite_inputs,
     iter_adaptive_csr_batches,
+    log_progress,
     mask_empty_rows_nan,
     pack_csr_batch,
     require_non_negative,
@@ -90,6 +92,8 @@ class _SGDParams:
     normalize_schedule: bool
     batch_size: int
     random_state: SeedLike
+    verbose: bool = False
+    start_time: float | None = None
 
     def __post_init__(self) -> None:
         require_non_negative_int("n_epochs", self.n_epochs)
@@ -336,7 +340,12 @@ def _optimize_bipartite_numpy(
     if global_max_w <= 0.0:
         return embedding
 
-    for start, end in iter_adaptive_csr_batches(W, max_batch_rows=params.batch_size):
+    batches = list(iter_adaptive_csr_batches(W, max_batch_rows=params.batch_size))
+    n_batches = len(batches)
+    batch_log_every = max(1, n_batches // 10) if n_batches > 1 else 1
+    epoch_log_every = max(1, params.n_epochs // 5) if params.n_epochs >= 5 else 1
+
+    for batch_idx, (start, end) in enumerate(batches, start=1):
         inds, wts, valid = pack_csr_batch(W, start, end)
         k_batch = inds.shape[1]
         if k_batch == 0 or not np.any(valid):
@@ -397,7 +406,32 @@ def _optimize_bipartite_numpy(
                 next_sample[active_idx, slot] += ep_sample_slot[active_idx]
                 next_neg[active_idx, slot] += n_neg * ep_neg_slot
 
+            if (
+                params.verbose
+                and n_batches == 1
+                and (epoch % epoch_log_every == 0 or epoch == params.n_epochs)
+            ):
+                pct = 100.0 * epoch / params.n_epochs
+                log_progress(
+                    f"  SGD epoch {epoch}/{params.n_epochs} ({pct:.0f}%)",
+                    verbose=True,
+                    start_time=params.start_time,
+                )
+
         embedding[start:end] = y_batch
+
+        if (
+            params.verbose
+            and n_batches > 1
+            and (batch_idx % batch_log_every == 0 or batch_idx == n_batches)
+        ):
+            pct = 100.0 * end / max(n_query, 1)
+            log_progress(
+                f"  SGD batch {batch_idx}/{n_batches} "
+                f"({end:,}/{n_query:,} cells, {pct:.1f}%)",
+                verbose=True,
+                start_time=params.start_time,
+            )
 
     return embedding
 
@@ -623,7 +657,7 @@ def _try_optimize_bipartite_umap(
         initial_alpha=params.learning_rate,
         negative_sample_rate=params.negative_sample_rate,
         parallel=False,
-        verbose=False,
+        verbose=params.verbose,
         move_other=False,
     )
     return np.asarray(out, dtype=np.float64)
@@ -833,6 +867,7 @@ def project_umap_sgd(
     key_added: str | None = None,
     return_details: Literal[False] = False,
     random_state: SeedLike = 0,
+    verbose: bool = False,
 ) -> FloatArray: ...
 
 
@@ -866,6 +901,7 @@ def project_umap_sgd(
     key_added: str | None = None,
     return_details: Literal[True],
     random_state: SeedLike = 0,
+    verbose: bool = False,
 ) -> ProjectionResult: ...
 
 
@@ -899,6 +935,7 @@ def project_umap_sgd(
     key_added: str | None = None,
     return_details: bool = ...,
     random_state: SeedLike = 0,
+    verbose: bool = False,
 ) -> FloatArray | ProjectionResult: ...
 
 
@@ -931,6 +968,7 @@ def project_umap_sgd(
     key_added: str | None = None,
     return_details: bool = False,
     random_state: SeedLike = 0,
+    verbose: bool = False,
 ) -> FloatArray | ProjectionResult:
     """Project query cells onto a reference UMAP via fixed-reference bipartite SGD.
 
@@ -1010,6 +1048,8 @@ def project_umap_sgd(
     random_state : int | np.random.Generator | None, default=0
         Random seed or Generator for reproducible negative sampling and scale
         estimation.
+    verbose : bool, default=False
+        If ``True``, print timestamped progress messages to stdout.
 
     Returns
     -------
@@ -1017,6 +1057,7 @@ def project_umap_sgd(
         Projected query coordinates of shape ``(n_query, n_dims)``, or a
         :class:`ProjectionResult` when ``return_details=True``.
     """
+    t0 = time.perf_counter()
     valid_init_kernel = _validate_kernel(init_kernel)
     if backend not in ("auto", "numpy", "numba", "umap"):
         raise ValueError(
@@ -1053,6 +1094,8 @@ def project_umap_sgd(
         normalize_schedule=normalize_schedule,
         batch_size=batch_size,
         random_state=random_state,
+        verbose=verbose,
+        start_time=t0,
     )
 
     init_resolved, init_label = resolve_query_obsm_init(
@@ -1061,6 +1104,14 @@ def project_umap_sgd(
         init_obsm_key=init_obsm_key,
         query_adata=resolved_query_adata,
         obsm_key=obsm_key,
+    )
+
+    log_progress(
+        f"Starting project_umap_sgd (n_query={W.shape[0]:,}, "
+        f"n_ref={ref_coords.shape[0]:,}, nnz={W.nnz:,}, "
+        f"n_epochs={sgd_params.n_epochs}, init='{init_label}')",
+        verbose=verbose,
+        start_time=t0,
     )
 
     y_init, sigma_val, coord_scale = _resolve_scale_and_init(
@@ -1077,6 +1128,12 @@ def project_umap_sgd(
         return_details=return_details,
         batch_size=sgd_params.batch_size,
         random_state=random_state,
+    )
+    log_progress(
+        f"Initialized query coordinates (a={a_val:.3f}, b={b_val:.3f}, "
+        f"coord_scale={coord_scale:.4g})",
+        verbose=verbose,
+        start_time=t0,
     )
 
     n_active_edges = _count_active_edges(
@@ -1103,9 +1160,26 @@ def project_umap_sgd(
     if n_active_edges == 0:
         emb_work = init_work.copy()
         chosen_backend = "numpy" if backend == "auto" else backend
+        log_progress(
+            "Skipping SGD (0 active edges)",
+            verbose=verbose,
+            start_time=t0,
+        )
     else:
+        log_progress(
+            f"Running bipartite SGD (backend='{backend}', "
+            f"n_epochs={sgd_params.n_epochs}, "
+            f"active_edges={n_active_edges:,}/{W_sgd.nnz:,})",
+            verbose=verbose,
+            start_time=t0,
+        )
         emb_work, chosen_backend = _dispatch_sgd_backend(
             init_work, ref_work, W_sgd, sgd_params, backend=backend
+        )
+        log_progress(
+            f"Completed bipartite SGD (backend='{chosen_backend}')",
+            verbose=verbose,
+            start_time=t0,
         )
 
     projected = emb_work * coord_scale if auto_scale else emb_work
@@ -1115,8 +1189,10 @@ def project_umap_sgd(
         store_in_query_adata(resolved_query_adata, projected, key_added)
 
     if not return_details:
+        log_progress("Finished project_umap_sgd", verbose=verbose, start_time=t0)
         return projected
 
+    log_progress("Computing projection diagnostics", verbose=verbose, start_time=t0)
     diagnostics = compute_projection_diagnostics(
         W,
         ref_coords,
@@ -1124,6 +1200,7 @@ def project_umap_sgd(
         sigma=sigma_val,
         batch_size=sgd_params.batch_size,
     )
+    log_progress("Finished project_umap_sgd", verbose=verbose, start_time=t0)
     return ProjectionResult(
         embedding=projected,
         method="sgd",

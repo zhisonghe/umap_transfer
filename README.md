@@ -212,8 +212,8 @@ All projection functions accept three input styles interchangeably:
 2. `(W, ref_adata=adata_ref, query_adata=adata_query)` (or `(W, adata_ref, query_adata=adata_query)`) — bipartite matrix + `AnnData` objects.
 3. `(cmap, ...)` — optional `CellMapper`-like object.
 
-### `project_umap(source, ref_umap=None, *, ref_adata=None, query_adata=None, method="sgd", return_details=False, **kwargs)`
-Unified entry point dispatching to `project_umap_sgd` (`method="sgd"`) or `project_umap_irls` (`method="irls"`).
+### `project_umap(source, ref_umap=None, *, ref_adata=None, query_adata=None, method="sgd", return_details=False, verbose=False, **kwargs)`
+Unified entry point dispatching to `project_umap_sgd` (`method="sgd"`) or `project_umap_irls` (`method="irls"`). Set `verbose=True` to print timestamped progress messages to stdout.
 
 ### `project_umap_sgd(source, ref_umap=None, *, ref_adata=None, query_adata=None, ...)`
 Fixed-reference bipartite UMAP SGD layout optimization (Option 1).
@@ -243,6 +243,7 @@ Fixed-reference bipartite UMAP SGD layout optimization (Option 1).
 | `key_added` | `None` | Writes projected coordinates to `query_adata.obsm[key_added]` (requires `query_adata`). |
 | `return_details` | `False` | Return a `ProjectionResult` with diagnostics instead of only the `np.ndarray`. |
 | `random_state` | `0` | `int`, `np.random.Generator`, or `None` for negative sampling and scale estimation. |
+| `verbose` | `False` | If `True`, print timestamped progress messages (`[YYYY-MM-DD HH:MM:SS] (+  X.XXs)`) to stdout. |
 
 ### `project_umap_irls(source, ref_umap=None, *, ref_adata=None, query_adata=None, ...)`
 2D-geometry-aware non-linear IRLS projection (Option 2).
@@ -263,6 +264,7 @@ Fixed-reference bipartite UMAP SGD layout optimization (Option 1).
 | `obsm_key`, `matrix_attr`, `key_added` | `"X_umap"`, `None`, `None` | Keys for reading from `ref_adata.obsm` and writing to `query_adata.obsm`. |
 | `return_details` | `False` | Return a `ProjectionResult` including `effective_weights` and `diagnostics`. |
 | `random_state` | `0` | `int`, `np.random.Generator`, or `None` for subsampled scale estimation (`>5000` cells). |
+| `verbose` | `False` | If `True`, print timestamped progress messages (`[YYYY-MM-DD HH:MM:SS] (+  X.XXs)`) to stdout. |
 
 ### `ProjectionResult`
 Frozen dataclass (`@dataclass(frozen=True, slots=True)`) returned when `return_details=True`:

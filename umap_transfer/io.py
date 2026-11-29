@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
 import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, TypeGuard
 
 import numpy as np
@@ -26,6 +28,28 @@ from ._types import (
 
 _DEFAULT_MAX_BATCH_NNZ = 2_000_000
 _MAX_SCALE_K_REF = 64
+
+
+# ---------------------------------------------------------------------------
+# Timestamped progress logging
+# ---------------------------------------------------------------------------
+
+
+def log_progress(
+    message: str,
+    *,
+    verbose: bool,
+    start_time: float | None = None,
+) -> None:
+    """Print a flushed, timestamped progress message when ``verbose=True``."""
+    if not verbose:
+        return
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if start_time is not None:
+        elapsed = time.perf_counter() - start_time
+        print(f"[{ts}] (+{elapsed:6.2f}s) [umap_transfer] {message}", flush=True)
+    else:
+        print(f"[{ts}] [umap_transfer] {message}", flush=True)
 
 
 # ---------------------------------------------------------------------------

@@ -38,6 +38,7 @@ def project_umap(
     query_adata: AnnDataLike | None = None,
     method: ProjectionMethod = "sgd",
     return_details: Literal[False] = False,
+    verbose: bool = False,
     **kwargs: Any,
 ) -> FloatArray: ...
 
@@ -51,6 +52,7 @@ def project_umap(
     query_adata: AnnDataLike | None = None,
     method: ProjectionMethod = "sgd",
     return_details: Literal[True],
+    verbose: bool = False,
     **kwargs: Any,
 ) -> ProjectionResult: ...
 
@@ -64,6 +66,7 @@ def project_umap(
     query_adata: AnnDataLike | None = None,
     method: ProjectionMethod = "sgd",
     return_details: bool = ...,
+    verbose: bool = False,
     **kwargs: Any,
 ) -> FloatArray | ProjectionResult: ...
 
@@ -76,6 +79,7 @@ def project_umap(
     query_adata: AnnDataLike | None = None,
     method: ProjectionMethod = "sgd",
     return_details: bool = False,
+    verbose: bool = False,
     **kwargs: Any,
 ) -> FloatArray | ProjectionResult:
     """Unified entry point for bipartite UMAP SGD and 2D-aware IRLS projection.
@@ -99,6 +103,8 @@ def project_umap(
         - ``"irls"``: 2D-geometry-aware non-linear IRLS (Cauchy / Gaussian / UMAP / L1).
     return_details : bool, default=False
         If ``True``, return a :class:`ProjectionResult` with diagnostics.
+    verbose : bool, default=False
+        If ``True``, print timestamped progress messages to stdout.
     **kwargs
         Forwarded to :func:`project_umap_sgd` or :func:`project_umap_irls`.
 
@@ -120,6 +126,7 @@ def project_umap(
             ref_adata=ref_adata,
             query_adata=query_adata,
             return_details=return_details,
+            verbose=verbose,
             **kwargs,
         )
     if method == "irls":
@@ -129,6 +136,7 @@ def project_umap(
             ref_adata=ref_adata,
             query_adata=query_adata,
             return_details=return_details,
+            verbose=verbose,
             **kwargs,
         )
     raise ValueError(f"Unknown method='{method}'. Expected 'sgd' or 'irls'.")

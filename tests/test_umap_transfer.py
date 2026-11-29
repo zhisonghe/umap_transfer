@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import types
 from dataclasses import dataclass, field
@@ -829,3 +830,71 @@ def test_enum_and_edge_value_errors(two_cluster: TwoClusterFixture) -> None:
         find_ab_params(spread=1.0, min_dist=3.0)
     with pytest.raises(ValueError, match="must have shape"):
         compute_projection_diagnostics(W, ref_umap, np.zeros((W.shape[0], 3)))
+
+
+def test_verbose_logging_timestamps_and_silent_default(
+    two_cluster: TwoClusterFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify silent default (verbose=False) and timestamped logs (verbose=True)."""
+    W, ref_umap = two_cluster.W, two_cluster.ref_umap
+    ts_line = re.compile(
+        r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \(\+\s*\d+\.\d{2}s\) "
+        r"\[umap_transfer\] .+$"
+    )
+
+    # Default verbose=False must stay silent
+    project_umap_irls(W, ref_umap)
+    project_umap_sgd(W, ref_umap, n_epochs=10, backend="numpy")
+    assert capsys.readouterr().out == ""
+
+    # IRLS verbose=True with multiple batches + return_details
+    project_umap_irls(W, ref_umap, batch_size=15, return_details=True, verbose=True)
+    irls_lines = capsys.readouterr().out.strip().splitlines()
+    assert len(irls_lines) >= 6
+    assert all(ts_line.match(line) for line in irls_lines)
+    irls_text = "\n".join(irls_lines)
+    assert "Starting project_umap_irls" in irls_text
+    assert "Using sigma=" in irls_text
+    assert "IRLS batch" in irls_text
+    assert "Computing projection diagnostics" in irls_text
+    assert "Finished project_umap_irls" in irls_text
+
+    # SGD verbose=True with multiple batches + return_details
+    project_umap_sgd(
+        W,
+        ref_umap,
+        n_epochs=10,
+        batch_size=15,
+        backend="numpy",
+        return_details=True,
+        verbose=True,
+    )
+    sgd_batch_lines = capsys.readouterr().out.strip().splitlines()
+    assert len(sgd_batch_lines) >= 6
+    assert all(ts_line.match(line) for line in sgd_batch_lines)
+    sgd_batch_text = "\n".join(sgd_batch_lines)
+    assert "Starting project_umap_sgd" in sgd_batch_text
+    assert "SGD batch" in sgd_batch_text
+    assert "Computing projection diagnostics" in sgd_batch_text
+    assert "Finished project_umap_sgd" in sgd_batch_text
+
+    # SGD verbose=True single batch logs epoch milestones
+    project_umap_sgd(
+        W,
+        ref_umap,
+        n_epochs=10,
+        batch_size=W.shape[0],
+        backend="numpy",
+        verbose=True,
+    )
+    sgd_epoch_lines = capsys.readouterr().out.strip().splitlines()
+    assert all(ts_line.match(line) for line in sgd_epoch_lines)
+    assert any("SGD epoch 10/10 (100%)" in line for line in sgd_epoch_lines)
+
+    # Unified wrapper forwards verbose=True
+    project_umap(W, ref_umap, method="irls", verbose=True)
+    wrapper_lines = capsys.readouterr().out.strip().splitlines()
+    assert wrapper_lines
+    assert all(ts_line.match(line) for line in wrapper_lines)
+    assert "Starting project_umap_irls" in "\n".join(wrapper_lines)

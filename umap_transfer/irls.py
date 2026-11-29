@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Literal, cast, overload
 
 import numpy as np
@@ -29,6 +30,7 @@ from .io import (
     extract_bipartite_inputs,
     iter_adaptive_csr_batches,
     linear_weighted_average,
+    log_progress,
     mask_empty_rows_nan,
     pack_csr_batch,
     require_non_negative,
@@ -479,6 +481,8 @@ def _run_irls_core(
     max_init_neighbors: int,
     compute_effective_weights: bool,
     random_state: SeedLike = 0,
+    verbose: bool = False,
+    start_time: float | None = None,
 ) -> tuple[FloatArray, sparse.csr_matrix | None]:
     """Internal IRLS engine shared by ``project_umap_irls`` and ``project_umap_sgd``."""
     n_query, n_ref = W.shape
@@ -494,13 +498,22 @@ def _run_irls_core(
         max_init_neighbors=max_init_neighbors,
         random_state=random_state,
     )
+    log_progress(
+        f"Initialized {n_query:,} query coordinates",
+        verbose=verbose,
+        start_time=start_time,
+    )
     projected = y_init.copy()
 
     eff_data: FloatArray | None = (
         np.zeros(W.data.shape, dtype=np.float64) if compute_effective_weights else None
     )
 
-    for start, end in iter_adaptive_csr_batches(W, max_batch_rows=batch_size):
+    batches = list(iter_adaptive_csr_batches(W, max_batch_rows=batch_size))
+    n_batches = len(batches)
+    log_every = max(1, n_batches // 5) if n_batches > 1 else 1
+
+    for batch_idx, (start, end) in enumerate(batches, start=1):
         inds, wts, valid = pack_csr_batch(W, start, end)
         if inds.shape[1] == 0 or not np.any(valid):
             continue
@@ -556,6 +569,19 @@ def _run_irls_core(
 
         proj_slice[valid] = y_curr
 
+        if (
+            verbose
+            and n_batches > 1
+            and (batch_idx % log_every == 0 or batch_idx == n_batches)
+        ):
+            pct = 100.0 * end / max(n_query, 1)
+            log_progress(
+                f"  IRLS batch {batch_idx}/{n_batches} "
+                f"({end:,}/{n_query:,} cells, {pct:.1f}%)",
+                verbose=True,
+                start_time=start_time,
+            )
+
     mask_empty_rows_nan(W, projected)
 
     if eff_data is None:
@@ -593,6 +619,7 @@ def project_umap_irls(
     key_added: str | None = None,
     return_details: Literal[False] = False,
     random_state: SeedLike = 0,
+    verbose: bool = False,
 ) -> FloatArray: ...
 
 
@@ -620,6 +647,7 @@ def project_umap_irls(
     key_added: str | None = None,
     return_details: Literal[True],
     random_state: SeedLike = 0,
+    verbose: bool = False,
 ) -> ProjectionResult: ...
 
 
@@ -647,6 +675,7 @@ def project_umap_irls(
     key_added: str | None = None,
     return_details: bool = ...,
     random_state: SeedLike = 0,
+    verbose: bool = False,
 ) -> FloatArray | ProjectionResult: ...
 
 
@@ -673,6 +702,7 @@ def project_umap_irls(
     key_added: str | None = None,
     return_details: bool = False,
     random_state: SeedLike = 0,
+    verbose: bool = False,
 ) -> FloatArray | ProjectionResult:
     """Project query cells onto a reference UMAP via 2D-aware IRLS.
 
@@ -733,6 +763,8 @@ def project_umap_irls(
         2D-reweighted sparse matrix ``effective_weights`` and per-cell diagnostics.
     random_state : int | np.random.Generator | None, default=0
         Random seed or Generator used during subsampled scale estimation.
+    verbose : bool, default=False
+        If ``True``, print timestamped progress messages to stdout.
 
     Returns
     -------
@@ -740,6 +772,7 @@ def project_umap_irls(
         Projected query coordinates of shape ``(n_query, n_dims)``, or a
         :class:`ProjectionResult` when ``return_details=True``.
     """
+    t0 = time.perf_counter()
     valid_kernel = _validate_kernel(kernel)
     if isinstance(init, str):
         _validate_base_init_str(init, allowed_extra=("query_obsm",))
@@ -771,6 +804,13 @@ def project_umap_irls(
         obsm_key=obsm_key,
     )
 
+    log_progress(
+        f"Starting project_umap_irls (kernel='{valid_kernel}', init='{init_label}', "
+        f"n_query={W.shape[0]:,}, n_ref={ref_coords.shape[0]:,}, nnz={W.nnz:,})",
+        verbose=verbose,
+        start_time=t0,
+    )
+
     sigma_val = (
         sigma_opt
         if sigma_opt is not None
@@ -780,6 +820,12 @@ def project_umap_irls(
             sigma_mult=mult_val,
             random_state=random_state,
         )
+    )
+    sigma_src = "user-supplied" if sigma_opt is not None else "auto-estimated"
+    log_progress(
+        f"Using sigma={sigma_val:.4g} ({sigma_src})",
+        verbose=verbose,
+        start_time=t0,
     )
 
     b_val = 0.9 if b_opt is None else b_opt
@@ -804,14 +850,18 @@ def project_umap_irls(
         max_init_neighbors=nbr_cap,
         compute_effective_weights=return_details,
         random_state=random_state,
+        verbose=verbose,
+        start_time=t0,
     )
 
     if key_added is not None:
         store_in_query_adata(resolved_query_adata, projected, key_added)
 
     if not return_details:
+        log_progress("Finished project_umap_irls", verbose=verbose, start_time=t0)
         return projected
 
+    log_progress("Computing projection diagnostics", verbose=verbose, start_time=t0)
     diagnostics = compute_projection_diagnostics(
         W,
         ref_coords,
@@ -820,6 +870,7 @@ def project_umap_irls(
         effective_weights=eff_matrix,
         batch_size=batch_cap,
     )
+    log_progress("Finished project_umap_irls", verbose=verbose, start_time=t0)
     return ProjectionResult(
         embedding=projected,
         method="irls",

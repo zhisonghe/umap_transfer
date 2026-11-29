@@ -56,6 +56,13 @@ This document records the full design conversation, architectural decisions, mul
 - **User request:** Run another round of code review to ensure no obvious issues remain, and synchronize `README.md`, `docs/principles.md`, and `docs/interaction_and_history.md`.
 - **Outcome:** Zero Critical issues. Both reviewers independently caught `spread` skipping validation when explicit `(a, b)` are supplied and minor `backend="auto"` wording drift in `README.md`/`docs/principles.md`; the verification subagent additionally caught weight-scale-sensitive absolute backtracking tolerance for `kernel="umap"` ($b > 1$), 1-arg `__array__(dtype=None)` compatibility in `_SupportsArray`, unused `a_val` overflow on extreme non-UMAP scales, `bool` rejection in float validators, and pre-scaling near `±1e308` in `_normalize_coords_for_scale`. All items were fixed, covered with regression tests, and verified clean.
 
+### Phase 9 — CellMapper Matrix Extraction, Large-Scale Benchmarking & Timestamped Verbose Logging
+- **User requests:**
+  1. Clarify how to extract the sparse mapping matrix `W` from a `CellMapper` object (resolving `AttributeError` when inspecting `cmap.query_to_ref.kernel_matrix` vs `mapping_matrix`).
+  2. Analyze scalability for atlas-scale projections: Scenario 1 (`n_ref = 476,521`, `n_query = 54,598`, `k = 30`) and Scenario 2 (`n_ref = 2,270,959`, `n_query = 1,770,578`, `k = 30`). Measured Scenario 1 directly (`0.79 s` for IRLS; `31.1 s` / `48.1 s` for pure-NumPy SGD at 60 / 100 epochs).
+  3. Add optional `verbose` progress messages with timestamps to all projection methods.
+- **Changes made:** Added `log_progress` helper in `umap_transfer/io.py` emitting flushed `[YYYY-MM-DD HH:MM:SS] (+  X.XXs) [umap_transfer] ...` lines and wired `verbose: bool = False` through `project_umap`, `project_umap_sgd` (initialization, active edges, epoch/batch progress, diagnostics), and `project_umap_irls` (scale estimation, initialization, batch progress, diagnostics), with full unit test coverage and README updates.
+
 ---
 
 ## 2. Detailed Implementation History (Commit by Commit)
@@ -92,7 +99,7 @@ This document records the full design conversation, architectural decisions, mul
 - **Data & numerical hardening (`io.py`, `irls.py`, `sgd.py`):** Moved `W.eliminate_zeros()` *after* `weight_power` with duplicate-sum and power overflow checks; capped `k_ref` at `64`, queried `k_ref + 1` for non-self neighbors, and normalized coordinates to $O(1)$ in `estimate_umap_scale`; centralized finite-bound scalar validators; rejected legacy `umap-learn` lacking `move_other` unconditionally; warned on heavily rescaled references with `auto_scale=False` and on zero active edges; added `cache=True` to Numba JIT and `@lru_cache` to `find_ab_params`; accepted `np.random.Generator` for `random_state`; stored `embedding.copy()` in `query_adata.obsm`; started `b > 1` backtracking at `step=1.0`; skipped wasted KD-tree calls for `"medoid"` / `"top_neighbor"`; added an $O(1)$ fast path to `iter_adaptive_csr_batches`.
 - **Readability & typing (`_types.py`, `__init__.py`, `irls.py`, `sgd.py`, `tests/`, `examples/`):** Replaced `ArrayLike` in `init` types with `CoordsLike` (catching string typos statically); added 3rd fallback `return_details: bool` overloads; introduced `_SGDParams`; renamed `eps` → `epochs_per_sample` in `sgd.py`; flattened `_sgd_kernel` and extracted `_apply_attractive_step` / `_apply_repulsive_steps` / `_resolve_scale_and_init`; split tests into 38 focused pytest tests with `TwoClusterFixture` and monotone-descent checks.
 
-### Final Verification & Polish Pass (Current Commit)
+### Commit `f22b105` — Final Verification & Polish Pass
 - Fixed all remaining items from the final Codex + Verification Subagent audit:
   - Validated `spread` unconditionally in `_resolve_ab_params` (even when explicit `a, b` are provided), preventing `ZeroDivisionError`/`NaN` with `auto_scale=True`.
   - Changed `kernel="umap"` ($b > 1$) backtracking improvement check to a relative tolerance (`curr_loss * (1 - tol)`) to preserve exact weight-scale invariance on tiny weights (`~1e-13`).
@@ -100,3 +107,8 @@ This document records the full design conversation, architectural decisions, mul
   - Computed `1.0 / sigma**(2b)` only when `kernel == "umap"` (avoiding unused `OverflowError` on extreme coordinate scales for Cauchy/Gaussian/$L_1$).
   - Rejected `bool` in `require_positive` and `require_non_negative`, pre-scaled by `max(|ref_coords|)` before median subtraction in `_normalize_coords_for_scale` (preventing `±1e308` subtraction overflow), avoided an unnecessary `estimate_umap_scale` call when `return_details=True` with explicit `init_sigma`, and short-circuited SGD immediately when `n_active_edges == 0`.
   - Synchronized `README.md`, `docs/principles.md`, and `docs/interaction_and_history.md` with exact code behavior (`backend="auto"` = `numba` → `numpy`; `umap-learn` opt-in via `backend="umap"`; `b < 1` smoothing floor; `random_state` accepting `np.random.Generator`), and added regression tests for every fix above.
+
+### Timestamped Verbose Progress Logging (Current Commit)
+- Added `log_progress` in `umap_transfer/io.py` outputting `[YYYY-MM-DD HH:MM:SS] (+  X.XXs) [umap_transfer] ...` with `flush=True`.
+- Added `verbose: bool = False` across `project_umap`, `project_umap_sgd`, and `project_umap_irls` (including all `@overload` signatures), reporting stage transitions, estimated/supplied `sigma`, initialization, active edge counts, epoch/batch milestones, diagnostics, and completion (while forwarding `verbose` to `umap-learn` when `backend="umap"`).
+- Added `capsys` unit tests verifying silent default (`verbose=False`) and formatted timestamped output (`verbose=True`), and updated `README.md` API documentation.
