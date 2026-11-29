@@ -472,6 +472,21 @@ def test_umap_kernel_converges_across_b_regimes(b_val: float) -> None:
         # For b <= 0.5, log(1 + a * d) is concave on [0, 1], so the min is at a vertex
         assert y[0, 0] < 0.05
 
+    # Weight-scale invariance for b > 1 with tiny weights (~1e-13)
+    if b_val > 1.0:
+        W_tiny_w = sparse.csr_matrix([[5e-13, 5e-13]])
+        y_tiny_w = project_umap_irls(
+            W_tiny_w,
+            ref_umap,
+            kernel="umap",
+            sigma=1.0,
+            a=a_val,
+            b=b_val,
+            init=np.array([[0.0, 0.0]]),
+            max_iter=50,
+        )
+        np.testing.assert_allclose(y_tiny_w[0], [0.5, 0.0], atol=1e-2)
+
 
 def test_split_cluster_55_45_snaps_to_dominant_mode() -> None:
     rng = np.random.default_rng(7)
@@ -528,10 +543,24 @@ def test_estimate_umap_scale_dense_huge_coords_and_non_self() -> None:
     scale_dense = estimate_umap_scale(grid, W_dense, sigma_mult=1.0, random_state=0)
     assert np.isfinite(scale_dense) and scale_dense > 0.0
 
-    # Huge finite coordinates (1e150) must not overflow to inf
+    # Huge finite coordinates (1e150) and asymmetric 1e308 offsets must not overflow
     huge_ref = grid * 1e150 + 1e152
     scale_huge = estimate_umap_scale(huge_ref, sigma_mult=1.0, random_state=0)
     assert np.isfinite(scale_huge) and scale_huge > 0.0
+
+    asym_ref = np.array([[-1e307, 0.0], [-1e307, 0.0], [1e307, 0.0]], dtype=np.float64)
+    scale_asym = estimate_umap_scale(asym_ref, sigma_mult=1.0, random_state=0)
+    assert np.isfinite(scale_asym) and scale_asym > 0.0
+
+    # True distance 2e308 > float64.max raises ValueError instead of crashing KDTree
+    unrep_ref = np.array([[-1e308, 0.0], [-1e308, 0.0], [1e308, 0.0]], dtype=np.float64)
+    with pytest.raises(ValueError, match="non-finite"):
+        estimate_umap_scale(unrep_ref, sigma_mult=1.0, random_state=0)
+
+    # Extreme sigma under non-UMAP kernel must not raise OverflowError in unused a_val
+    W_ext = sparse.csr_matrix([[0.5, 0.5, 0.0]])
+    y_ext = project_umap_irls(W_ext, asym_ref * 1e-100, kernel="cauchy")
+    assert np.all(np.isfinite(y_ext))
 
     # Degenerate n_ref < 2 scales by sigma_mult
     assert estimate_umap_scale(grid[:1], sigma_mult=3.0) == 3.0
@@ -743,7 +772,34 @@ def test_non_finite_and_non_positive_scalar_guards(
     with pytest.raises(ValueError, match="finite and positive"):
         project_umap_sgd(W, ref_umap, a=bad_val, b=1.0)
     with pytest.raises(ValueError, match="finite and positive"):
+        # spread must be validated even when explicit (a, b) are supplied
+        project_umap_sgd(W, ref_umap, a=1.0, b=1.0, spread=bad_val, auto_scale=True)
+    with pytest.raises(ValueError, match="finite and positive"):
         find_ab_params(spread=bad_val, min_dist=0.1)
+
+
+def test_supports_array_1arg_protocol_and_bool_float_rejection(
+    two_cluster: TwoClusterFixture,
+) -> None:
+    """Verify 1-arg __array__(dtype=None) satisfies CoordsLike and bools fail."""
+
+    class OneArgArrayLike:
+        def __init__(self, arr: FloatArray) -> None:
+            self._arr = arr
+
+        def __array__(self, dtype: Any = None) -> FloatArray:
+            return np.asarray(self._arr, dtype=dtype)
+
+    W, ref_umap = two_cluster.W, two_cluster.ref_umap
+    wrapped_ref = OneArgArrayLike(ref_umap)
+    wrapped_init = OneArgArrayLike(linear_weighted_average(W, ref_umap))
+    y = project_umap_irls(W, wrapped_ref, init=wrapped_init)
+    assert y.shape == (W.shape[0], 2)
+
+    with pytest.raises(ValueError, match="finite positive number"):
+        project_umap_irls(W, ref_umap, sigma=True)
+    with pytest.raises(ValueError, match="finite non-negative number"):
+        project_umap_irls(W, ref_umap, tol=False)
 
 
 def test_enum_and_edge_value_errors(two_cluster: TwoClusterFixture) -> None:

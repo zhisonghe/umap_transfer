@@ -679,14 +679,19 @@ def _resolve_ab_params(
     min_dist: float,
     a: float | None,
     b: float | None,
-) -> tuple[float, float]:
-    """Resolve explicit ``(a, b)`` or fit them from ``(spread, min_dist)``."""
+) -> tuple[float, float, float]:
+    """Validate ``spread`` and resolve explicit ``(a, b)`` or fit from ``min_dist``."""
+    spread_val = require_positive("spread", spread)
     a_opt = require_positive("a", a) if a is not None else None
     b_opt = require_positive("b", b) if b is not None else None
     if a_opt is not None and b_opt is not None:
-        return a_opt, b_opt
-    a_fit, b_fit = find_ab_params(spread=spread, min_dist=min_dist)
-    return (a_fit if a_opt is None else a_opt), (b_fit if b_opt is None else b_opt)
+        return spread_val, a_opt, b_opt
+    a_fit, b_fit = find_ab_params(spread=spread_val, min_dist=min_dist)
+    return (
+        spread_val,
+        (a_fit if a_opt is None else a_opt),
+        (b_fit if b_opt is None else b_opt),
+    )
 
 
 def _resolve_scale_and_init(
@@ -708,7 +713,7 @@ def _resolve_scale_and_init(
     """Compute initial query coordinates, bandwidth ``sigma``, and ``coord_scale``."""
     needs_base_scale = (
         auto_scale
-        or return_details
+        or (return_details and init_sigma is None)
         or (
             isinstance(init_resolved, str)
             and init_resolved in ("irls", "kde_mode")
@@ -738,7 +743,11 @@ def _resolve_scale_and_init(
                 ref_coords, W, sigma_mult=1.0, random_state=random_state
             )
         )
-        init_a = 1.0 / (irls_sigma ** (2.0 * _DEFAULT_UMAP_B))
+        init_a = (
+            1.0 / (irls_sigma ** (2.0 * _DEFAULT_UMAP_B))
+            if init_kernel == "umap"
+            else 1.0
+        )
         y_init, _ = _run_irls_core(
             W,
             ref_coords,
@@ -1009,12 +1018,17 @@ def project_umap_sgd(
         :class:`ProjectionResult` when ``return_details=True``.
     """
     valid_init_kernel = _validate_kernel(init_kernel)
+    if backend not in ("auto", "numpy", "numba", "umap"):
+        raise ValueError(
+            f"Unknown backend='{backend}'. "
+            "Expected 'auto', 'numpy', 'numba', or 'umap'."
+        )
     if isinstance(init, str):
         _validate_base_init_str(init, allowed_extra=("irls", "query_obsm"))
     init_sigma_opt = (
         require_positive("init_sigma", init_sigma) if init_sigma is not None else None
     )
-    a_val, b_val = _resolve_ab_params(spread, min_dist, a, b)
+    spread_val, a_val, b_val = _resolve_ab_params(spread, min_dist, a, b)
 
     W, ref_coords, resolved_query_adata = extract_bipartite_inputs(
         source,
@@ -1056,7 +1070,7 @@ def project_umap_sgd(
         init_sigma=init_sigma_opt,
         init_kernel=valid_init_kernel,
         auto_scale=auto_scale,
-        spread=spread,
+        spread=spread_val,
         n_epochs=sgd_params.n_epochs,
         a_explicit=a is not None,
         b_explicit=b is not None,
@@ -1085,9 +1099,14 @@ def project_umap_sgd(
         ref_work = ref_coords
         init_work = y_init
 
-    emb_work, chosen_backend = _dispatch_sgd_backend(
-        init_work, ref_work, W_sgd, sgd_params, backend=backend
-    )
+    chosen_backend: str
+    if n_active_edges == 0:
+        emb_work = init_work.copy()
+        chosen_backend = "numpy" if backend == "auto" else backend
+    else:
+        emb_work, chosen_backend = _dispatch_sgd_backend(
+            init_work, ref_work, W_sgd, sgd_params, backend=backend
+        )
 
     projected = emb_work * coord_scale if auto_scale else emb_work
     mask_empty_rows_nan(W, projected)

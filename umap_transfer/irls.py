@@ -431,7 +431,8 @@ def _step_umap_b_gt_1(
         cand_diff = nbr_coords[active] - cand[:, None, :]
         cand_d2 = np.sum(cand_diff * cand_diff, axis=2)
         cand_loss = _umap_attractive_loss(wts[active], cand_d2, a, b)
-        accepted = cand_loss < curr_loss[active] - _BACKTRACK_IMPROVE_TOL
+        # Relative tolerance preserves invariance to global weight scaling
+        accepted = cand_loss < curr_loss[active] * (1.0 - _BACKTRACK_IMPROVE_TOL)
         if np.any(accepted):
             active_idx = np.flatnonzero(active)
             acc_idx = active_idx[accepted]
@@ -782,7 +783,12 @@ def project_umap_irls(
     )
 
     b_val = 0.9 if b_opt is None else b_opt
-    a_val = (1.0 / (sigma_val ** (2.0 * b_val))) if a_opt is None else a_opt
+    if a_opt is not None:
+        a_val = a_opt
+    elif valid_kernel == "umap":
+        a_val = 1.0 / (sigma_val ** (2.0 * b_val))
+    else:
+        a_val = 1.0
 
     projected, eff_matrix = _run_irls_core(
         W,

@@ -34,7 +34,9 @@ _MAX_SCALE_K_REF = 64
 
 
 def require_positive(name: str, value: float) -> float:
-    """Validate that ``value`` is finite and strictly positive."""
+    """Validate that ``value`` is a finite strictly positive number (excluding bool)."""
+    if isinstance(value, bool):
+        raise ValueError(f"`{name}` must be a finite positive number, got {value!r}.")
     val = float(value)
     if not np.isfinite(val) or val <= 0.0:
         raise ValueError(f"`{name}` must be finite and positive, got {value}.")
@@ -42,7 +44,11 @@ def require_positive(name: str, value: float) -> float:
 
 
 def require_non_negative(name: str, value: float) -> float:
-    """Validate that ``value`` is finite and non-negative."""
+    """Validate that ``value`` is a finite non-negative number (excluding bool)."""
+    if isinstance(value, bool):
+        raise ValueError(
+            f"`{name}` must be a finite non-negative number, got {value!r}."
+        )
     val = float(value)
     if not np.isfinite(val) or val < 0.0:
         raise ValueError(f"`{name}` must be finite and non-negative, got {value}.")
@@ -609,14 +615,18 @@ def linear_weighted_average(
 def _normalize_coords_for_scale(
     ref_coords: FloatArray,
 ) -> tuple[FloatArray, float]:
-    """Translate and scale ``ref_coords`` to O(1) magnitude to avoid norm overflow."""
-    center = np.median(ref_coords, axis=0)
-    shifted = ref_coords - center
-    # max(|shifted|) is computed without squaring, so even 1e200 coordinates stay finite
+    """Scale and translate ``ref_coords`` to O(1) magnitude without overflow."""
+    # Pre-scale by max(|ref_coords|) so subtracting median cannot overflow near 1e308
+    raw_max = float(np.max(np.abs(ref_coords)))
+    if not np.isfinite(raw_max) or raw_max == 0.0:
+        return np.zeros_like(ref_coords), 1.0
+    prescaled = ref_coords / raw_max
+    center = np.median(prescaled, axis=0)
+    shifted = prescaled - center
     max_abs = float(np.max(np.abs(shifted)))
     if not np.isfinite(max_abs) or max_abs == 0.0:
-        return shifted, 1.0
-    return shifted / max_abs, max_abs
+        return shifted, raw_max
+    return shifted / max_abs, raw_max * max_abs
 
 
 def _estimate_ref_spacing(

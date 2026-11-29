@@ -26,7 +26,7 @@ WeightNormType = Literal["row_max", "global_max", "none"]
 class _SupportsArray(Protocol):
     """Protocol for array-like objects (e.g., DataFrame, ArrayView) excluding str."""
 
-    def __array__(self, dtype: Any = ..., copy: Any = ...) -> NDArray[Any]: ...
+    def __array__(self) -> NDArray[Any]: ...
 
 
 CoordsLike = NDArray[Any] | _SupportsArray | Sequence[Sequence[float]]

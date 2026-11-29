@@ -78,7 +78,7 @@ $$\mathcal{L}(y_i) = \sum_{j \in \mathcal{N}(i)} w'_{ij} \log\!\big(1 + a\|y_i -
 - **Negative-sampling repulsion:** Random repulsion against fixed reference points prevents centroid collapse and preserves the local spread/density of the reference UMAP.
 - **Robust initialization:** Defaults to `init="irls"` (or `"kde_mode"`) so cells with split neighborhoods start inside their dominant 2D cluster rather than an empty void; also supports initializing from any precomputed query UMAP (`init=query_umap` or `init_obsm_key="X_umap"`).
 - **Row-max normalization:** By default (`weight_norm="row_max"`), each query cell's strongest edge is scaled to `1.0` before computing `epochs_per_sample`, matching UMAP's fuzzy simplicial set scaling.
-- **Backends:** Automatically selects cached `numba` → `umap-learn` → vectorized slot-by-slot pure-NumPy SGD.
+- **Backends:** `backend="auto"` automatically selects cached `numba` → vectorized slot-by-slot pure-NumPy SGD; `umap-learn` (`move_other=False`, float32) can be selected explicitly via `backend="umap"`.
 
 ### Option 2 — 2D-Aware Non-Linear Weight Reweighting via IRLS (`project_umap_irls`)
 
@@ -237,12 +237,12 @@ Fixed-reference bipartite UMAP SGD layout optimization (Option 1).
 | `init_sigma`, `init_kernel` | `None`, `"cauchy"` | Bandwidth and kernel used by `"irls"` or `"kde_mode"` initialization. |
 | `weight_norm` | `"row_max"` | `"row_max"` (scales each row's max edge to `1.0`), `"global_max"`, or `"none"` (treats weights as raw probabilities in `(0, 1]`). |
 | `weight_power` | `1.0` | Optional exponent `w ** weight_power` applied to input weights before optimization. |
-| `backend` | `"auto"` | `"auto"`, `"numba"`, `"umap"`, or `"numpy"`. |
+| `backend` | `"auto"` | `"auto"` (`numba` → `numpy`), `"numba"`, `"umap"` (opt-in `umap-learn`), or `"numpy"`. |
 | `batch_size` | `4096` | Maximum query batch size (adaptively bounded for ragged graphs). |
 | `obsm_key`, `matrix_attr` | `"X_umap"`, `None` | Key in `ref_adata.obsm`, and optional matrix attribute name for wrapper objects. |
 | `key_added` | `None` | Writes projected coordinates to `query_adata.obsm[key_added]` (requires `query_adata`). |
 | `return_details` | `False` | Return a `ProjectionResult` with diagnostics instead of only the `np.ndarray`. |
-| `random_state` | `0` | Seed for reproducible negative sampling and subsampled scale estimation. |
+| `random_state` | `0` | `int`, `np.random.Generator`, or `None` for negative sampling and scale estimation. |
 
 ### `project_umap_irls(source, ref_umap=None, *, ref_adata=None, query_adata=None, ...)`
 2D-geometry-aware non-linear IRLS projection (Option 2).
@@ -262,7 +262,7 @@ Fixed-reference bipartite UMAP SGD layout optimization (Option 1).
 | `max_init_neighbors` | `256` | Maximum neighbors per cell used in pairwise mode search during initialization. |
 | `obsm_key`, `matrix_attr`, `key_added` | `"X_umap"`, `None`, `None` | Keys for reading from `ref_adata.obsm` and writing to `query_adata.obsm`. |
 | `return_details` | `False` | Return a `ProjectionResult` including `effective_weights` and `diagnostics`. |
-| `random_state` | `0` | Seed used during subsampled scale estimation when `n_ref` or `n_query > 5000`. |
+| `random_state` | `0` | `int`, `np.random.Generator`, or `None` for subsampled scale estimation (`>5000` cells). |
 
 ### `ProjectionResult`
 Frozen dataclass (`@dataclass(frozen=True, slots=True)`) returned when `return_details=True`:
