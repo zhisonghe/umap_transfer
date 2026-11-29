@@ -25,7 +25,7 @@ Requires **Python >= 3.12**, `numpy`, and `scipy` (no hard dependency on `anndat
 
 ### Using `uv` (recommended)
 ```bash
-git clone <repo-url> umap_transfer
+git clone https://github.com/zhisonghe/umap_transfer.git
 cd umap_transfer
 
 # Create a Python 3.12+ virtual environment and install
@@ -53,7 +53,7 @@ pixi add --pypi -e .
 
 ### Direct GitHub install
 ```bash
-pip install "git+https://github.com/<user>/umap_transfer.git"
+pip install "git+https://github.com/zhisonghe/umap_transfer.git"
 ```
 
 ### Optional extras
