@@ -121,3 +121,23 @@ Detailed breakdown of all fixing steps applied in this commit:
      - `mypy --strict umap_transfer tests examples`: **0 issues in 7 files**
      - `ruff check` & `ruff format --check`: **0 issues**
      - `pytest --cov=umap_transfer`: **22/22 passed, 0 warnings**
+
+### Phase 7 — Multi-Model Code Review (Claude Code + OpenAI Codex + Readability Subagent) & Hardening Pass
+- **User requests:**
+  1. Run one **Claude Code** agent and one **OpenAI Codex** agent in read-only mode to perform independent code reviews, plus a dedicated **Code Readability Subagent**.
+  2. Apply the consensus Major bug fixes and high-impact readability refactors.
+- **Consensus & high-impact improvements implemented:**
+  1. **Post-`weight_power` finiteness & zero-cleanup (`io.py`):** Validated `weight_power` as finite & positive, checked `sum_duplicates()` and `np.power()` for overflow, and moved `W.eliminate_zeros()` *after* `weight_power` so underflowed zeros never crash `effective_weights` alignment or teleport cells to `[0, 0]`.
+  2. **Scale estimation hardening (`io.py`):** Capped `k_ref` at `64` (preventing multi-GB KD-tree allocations on dense matrices), queried `k_ref + 1` to measure the true non-self `k_ref`-th neighbor, and normalized coordinates to $O(1)$ before distance evaluation so extreme finite coordinates (e.g., `1e150`) never overflow.
+  3. **Finite-bound scalar & helper validation (`io.py`, `irls.py`, `sgd.py`):** Added centralized `require_positive`, `require_non_negative`, `require_positive_int`, and `require_non_negative_int` validators (rejecting `NaN`, `Inf`, and `bool`), added canonical CSR coercion to exported helpers, and stored `embedding.copy()` in `query_adata.obsm` to prevent aliasing.
+  4. **SGD safety & ergonomics (`sgd.py`):** Added warnings when `auto_scale=False` on heavily rescaled references and when zero edges are active over `n_epochs`; rejected legacy `umap-learn` lacking `move_other` unconditionally; enabled `cache=True` on Numba JIT; `@lru_cache`d `find_ab_params`; accepted `np.random.Generator` for `random_state`; recorded `query_obsm:<key>` and `n_active_edges` in `params`.
+  5. **Readability & strict typing (`_types.py`, `__init__.py`, `irls.py`, `sgd.py`, `tests/`):**
+     - Replaced `ArrayLike` in `init` types with `CoordsLike` (`NDArray | _SupportsArray | Sequence[Sequence[float]]`) so `init="typo"` is caught statically by `mypy --strict`.
+     - Added 3rd fallback `return_details: bool` `@overload`s across `project_umap`, `project_umap_sgd`, and `project_umap_irls` (collapsing `__init__.py`'s 4-branch dispatch).
+     - Bundled internal SGD hyperparameters into `_SGDParams`, renamed `eps` → `epochs_per_sample` in `sgd.py`, flattened `_sgd_kernel` and removed orphaned underscores, extracted `_apply_attractive_step` / `_apply_repulsive_steps` / `_resolve_scale_and_init`, started `b > 1` backtracking at `step=1.0`, skipped wasted KD-tree scale estimation for `"medoid"` / `"top_neighbor"`, and added inline math comments.
+     - Refactored `tests/test_umap_transfer.py` into 38 focused/parametrized pytest tests (with `TwoClusterFixture`, monotone-descent checks, and regression tests for every bug above).
+- **Final validation (`.venv`, Python 3.14.10):**
+  - `mypy --strict umap_transfer tests examples`: **0 issues in 7 files**
+  - `ruff check` & `ruff format --check`: **0 issues**
+  - `pytest --cov=umap_transfer`: **38/38 passed, 0 warnings** (`irls.py`: 98%, `_types.py`: 100%, overall: 85%)
+

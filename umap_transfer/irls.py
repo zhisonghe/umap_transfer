@@ -1,8 +1,8 @@
-"""Option 2: 2D-aware non-linear reweighting (Cauchy / Mean-Shift / UMAP / L1)."""
+"""2D-geometry-aware non-linear reweighting (Cauchy / Mean-Shift / UMAP / L1 IRLS)."""
 
 from __future__ import annotations
 
-from typing import Literal, overload
+from typing import Literal, cast, overload
 
 import numpy as np
 from scipy import sparse
@@ -15,23 +15,39 @@ from ._types import (
     IntArray,
     IRLSInitType,
     KernelType,
+    MatrixLike,
     RefInputLike,
+    SeedLike,
     SourceLike,
 )
 from .io import (
     ProjectionResult,
+    _as_canonical_csr,
+    _validate_ref_coords,
     compute_projection_diagnostics,
     estimate_umap_scale,
     extract_bipartite_inputs,
     iter_adaptive_csr_batches,
     linear_weighted_average,
+    mask_empty_rows_nan,
     pack_csr_batch,
+    require_non_negative,
+    require_non_negative_int,
+    require_positive,
+    require_positive_int,
     resolve_query_obsm_init,
     store_in_query_adata,
     validate_query_adata_for_write,
 )
 
 _VALID_KERNELS: frozenset[str] = frozenset({"cauchy", "gaussian", "umap", "l1"})
+_VALID_BASE_INITS: frozenset[str] = frozenset(
+    {"kde_mode", "medoid", "top_neighbor", "weighted_mean"}
+)
+_MAX_PAIRWISE_ELEMENTS = 4_000_000
+_UMAP_SMOOTH_REL = 0.01
+_BACKTRACK_MAX_HALVINGS = 8
+_BACKTRACK_IMPROVE_TOL = 1e-12
 
 
 def _validate_kernel(kernel: str) -> KernelType:
@@ -40,7 +56,16 @@ def _validate_kernel(kernel: str) -> KernelType:
             f"Unknown kernel='{kernel}'. Expected one of 'cauchy', 'gaussian', "
             "'umap', 'l1'."
         )
-    return kernel  # type: ignore[return-value]
+    return cast(KernelType, kernel)
+
+
+def _validate_base_init_str(init: str, *, allowed_extra: tuple[str, ...] = ()) -> None:
+    allowed = _VALID_BASE_INITS | set(allowed_extra)
+    if init not in allowed:
+        opts = ", ".join(sorted(f"'{k}'" for k in allowed))
+        raise ValueError(
+            f"Unknown init='{init}'. Expected one of {opts}, or an array-like."
+        )
 
 
 def _select_top_k_per_row(
@@ -58,7 +83,11 @@ def _select_top_k_per_row(
 
 
 def _pairwise_dist_sq_batched(coords: FloatArray) -> FloatArray:
-    """Compute pairwise squared distances ``(m, k, k)`` without a 4D array."""
+    """Compute pairwise squared distances ``(m, k, k)`` without a 4D array.
+
+    Mean-centering each neighborhood before forming ``||x||^2 + ||y||^2 - 2 x.y``
+    prevents catastrophic cancellation when UMAP coordinates carry large offsets.
+    """
     centered = coords - np.mean(coords, axis=1, keepdims=True)
     sq_norms = np.sum(centered * centered, axis=2)  # (m, k)
     gram = np.einsum("mid,mjd->mij", centered, centered)  # (m, k, k)
@@ -73,16 +102,16 @@ def _init_batch(
     inds: IntArray,
     wts: FloatArray,
     valid: BoolArray,
-    ref_umap: FloatArray,
+    ref_coords: FloatArray,
     *,
     init: str,
-    sigma: float,
+    sigma: float | None,
     kernel: KernelType,
     max_init_neighbors: int = 256,
 ) -> FloatArray:
     """Initialize projected coordinates for a packed batch of query cells."""
     batch_size = inds.shape[0]
-    n_dims = ref_umap.shape[1]
+    n_dims = ref_coords.shape[1]
     out: FloatArray = np.full((batch_size, n_dims), np.nan, dtype=np.float64)
 
     if inds.shape[1] == 0 or not np.any(valid):
@@ -94,33 +123,21 @@ def _init_batch(
     if init == "top_neighbor":
         best = np.argmax(v_wts, axis=1)
         chosen = v_inds[np.arange(v_inds.shape[0]), best]
-        out[valid] = ref_umap[chosen]
+        out[valid] = ref_coords[chosen]
         return out
 
-    if init == "weighted_mean":
-        coords = ref_umap[v_inds]  # (m, k, D)
-        w_sum = v_wts.sum(axis=1, keepdims=True)
-        out[valid] = np.einsum("mk,mkd->md", v_wts, coords) / w_sum
-        return out
-
-    if init not in ("medoid", "kde_mode"):
-        raise ValueError(
-            f"Unknown init='{init}'. Expected one of "
-            "'kde_mode', 'medoid', 'top_neighbor', 'weighted_mean', or an array-like."
-        )
-
-    # Cap k and sub-chunk so m * k^2 stays bounded in memory (~64 MB peak)
-    c_inds, c_wts = _select_top_k_per_row(v_inds, v_wts, max_init_neighbors)
-    m, k = c_inds.shape
-    sub_batch = max(1, 4_000_000 // max(k * k, 1))
+    # Cap k and sub-chunk so m * k^2 stays bounded in memory (~130 MB peak at k=256)
+    capped_inds, capped_wts = _select_top_k_per_row(v_inds, v_wts, max_init_neighbors)
+    m, k = capped_inds.shape
+    sub_batch = max(1, _MAX_PAIRWISE_ELEMENTS // max(k * k, 1))
     chosen_all = np.empty(m, dtype=np.int64)
-    inv_sigma_sq = 1.0 / (sigma * sigma)
+    inv_sigma_sq = (1.0 / (sigma * sigma)) if sigma is not None else 1.0
 
     for s in range(0, m, sub_batch):
         e = min(s + sub_batch, m)
-        sub_inds = c_inds[s:e]
-        sub_wts = c_wts[s:e]
-        coords = ref_umap[sub_inds]  # (sub_m, k, D)
+        sub_inds = capped_inds[s:e]
+        sub_wts = capped_wts[s:e]
+        coords = ref_coords[sub_inds]  # (sub_m, k, D)
         dist_sq = _pairwise_dist_sq_batched(coords)  # (sub_m, k, k)
         row_arange = np.arange(e - s)
 
@@ -130,6 +147,7 @@ def _init_batch(
             cost = np.where(sub_wts > 0.0, cost, np.inf)
             best = np.argmin(cost, axis=1)
         else:
+            # init == "kde_mode": pick neighbor with highest weighted 2D kernel density
             if kernel == "gaussian":
                 K = np.exp(-0.5 * dist_sq * inv_sigma_sq)
             else:
@@ -140,12 +158,12 @@ def _init_batch(
 
         chosen_all[s:e] = sub_inds[row_arange, best]
 
-    out[valid] = ref_umap[chosen_all]
+    out[valid] = ref_coords[chosen_all]
     return out
 
 
 def initialize_query_embedding(
-    W: sparse.csr_matrix,
+    W: MatrixLike,
     ref_umap: FloatArray,
     *,
     init: BaseInitType = "kde_mode",
@@ -153,41 +171,45 @@ def initialize_query_embedding(
     kernel: KernelType = "cauchy",
     batch_size: int = 2048,
     max_init_neighbors: int = 256,
+    random_state: SeedLike = 0,
 ) -> FloatArray:
-    """Compute initial 2D coordinates for query cells from a bipartite graph.
+    """Compute initial embedding coordinates for query cells from a bipartite graph.
 
     Parameters
     ----------
-    W : scipy.sparse.csr_matrix
+    W : MatrixLike
         Bipartite weighted adjacency matrix of shape ``(n_query, n_ref)``.
     ref_umap : FloatArray
         Reference embedding of shape ``(n_ref, n_dims)``.
-    init : {"kde_mode", "medoid", "top_neighbor", "weighted_mean"} | ArrayLike
+    init : {"kde_mode", "medoid", "top_neighbor", "weighted_mean"} | CoordsLike
         Initialization strategy or explicit ``(n_query, n_dims)`` coordinate array.
     sigma : float | None, default=None
-        Bandwidth for ``"kde_mode"``. Estimated automatically if ``None``.
+        Bandwidth for ``"kde_mode"``. Estimated automatically only when needed.
     kernel : {"cauchy", "gaussian", "umap", "l1"}, default="cauchy"
         Kernel family used by ``"kde_mode"``.
     batch_size : int, default=2048
         Maximum number of query cells processed per vectorized batch.
     max_init_neighbors : int, default=256
         Maximum neighbors per cell used in O(k^2) pairwise mode search.
+    random_state : int | np.random.Generator | None, default=0
+        Seed used if ``sigma`` is estimated automatically for ``"kde_mode"``.
 
     Returns
     -------
     FloatArray
-        Initial coordinates of shape ``(n_query, n_dims)``.
+        Initial coordinates of shape ``(n_query, n_dims)`` with ``NaN`` on
+        zero-degree rows.
     """
-    _validate_kernel(kernel)
-    if batch_size <= 0:
-        raise ValueError(f"`batch_size` must be positive, got {batch_size}.")
-    if max_init_neighbors <= 0:
-        raise ValueError(
-            f"`max_init_neighbors` must be positive, got {max_init_neighbors}."
-        )
+    valid_kernel = _validate_kernel(kernel)
+    batch_cap = require_positive_int("batch_size", batch_size)
+    nbr_cap = require_positive_int("max_init_neighbors", max_init_neighbors)
+    if sigma is not None:
+        require_positive("sigma", sigma)
 
-    n_query = W.shape[0]
-    n_dims = ref_umap.shape[1]
+    ref_coords = _validate_ref_coords(ref_umap)
+    W_csr = _as_canonical_csr(W, n_ref=ref_coords.shape[0])
+    n_query = W_csr.shape[0]
+    n_dims = ref_coords.shape[1]
 
     if not isinstance(init, str):
         arr = np.asarray(init, dtype=np.float64)
@@ -196,33 +218,42 @@ def initialize_query_embedding(
                 f"Custom `init` array must have shape {(n_query, n_dims)}, "
                 f"got {arr.shape}."
             )
-        non_empty = np.diff(W.indptr) > 0
+        non_empty = np.diff(W_csr.indptr) > 0
         if np.any(non_empty) and not np.all(np.isfinite(arr[non_empty])):
             raise ValueError(
                 "Custom `init` array contains NaN or infinite values for query "
                 "cells with positive-weight neighbors."
             )
-        return arr.copy()
+        out = arr.copy()
+        mask_empty_rows_nan(W_csr, out)
+        return out
+
+    _validate_base_init_str(init)
 
     if init == "weighted_mean":
-        return linear_weighted_average(W, ref_umap)
+        return linear_weighted_average(W_csr, ref_coords)
 
-    sigma_val = float(sigma) if sigma is not None else estimate_umap_scale(ref_umap, W)
-    if sigma_val <= 0.0:
-        raise ValueError(f"`sigma` must be positive, got {sigma_val}.")
+    # Only estimate sigma when init == "kde_mode" (medoid/top_neighbor don't use it)
+    sigma_val: float | None = None
+    if init == "kde_mode":
+        sigma_val = (
+            float(sigma)
+            if sigma is not None
+            else estimate_umap_scale(ref_coords, W_csr, random_state=random_state)
+        )
 
-    out: FloatArray = np.full((n_query, n_dims), np.nan, dtype=np.float64)
-    for start, end in iter_adaptive_csr_batches(W, max_batch_rows=batch_size):
-        inds, wts, valid = pack_csr_batch(W, start, end)
+    out = np.full((n_query, n_dims), np.nan, dtype=np.float64)
+    for start, end in iter_adaptive_csr_batches(W_csr, max_batch_rows=batch_cap):
+        inds, wts, valid = pack_csr_batch(W_csr, start, end)
         out[start:end] = _init_batch(
             inds,
             wts,
             valid,
-            ref_umap,
+            ref_coords,
             init=init,
             sigma=sigma_val,
-            kernel=kernel,
-            max_init_neighbors=max_init_neighbors,
+            kernel=valid_kernel,
+            max_init_neighbors=nbr_cap,
         )
     return out
 
@@ -234,7 +265,6 @@ def _normalize_weights_safe(eff: FloatArray, fallback_wts: FloatArray) -> FloatA
     normed = np.divide(eff, denom, out=np.zeros_like(eff), where=ok)
     if np.all(ok):
         return normed
-    # Degenerate overflow/underflow row: fall back to normalized input weights
     fb_denom = np.sum(fallback_wts, axis=1, keepdims=True)
     fb_norm = np.divide(
         fallback_wts,
@@ -254,16 +284,17 @@ def _compute_smooth_irls_weights(
     a: float,
     b: float,
 ) -> FloatArray:
-    """Compute row-normalized non-linearly transformed weights for smooth kernels."""
+    """Compute row-normalized IRLS weights for smooth redescending kernels."""
     pos_mask = wts > 0.0
 
     if kernel == "cauchy":
+        # Minimizes sum_j w_j * log(1 + d_j^2 / sigma^2)  [t-UMAP attractive loss]
         inv_sigma_sq = 1.0 / (sigma * sigma)
         eff = np.where(pos_mask, wts / (1.0 + dist_sq * inv_sigma_sq), 0.0)
         return _normalize_weights_safe(eff, wts)
 
     if kernel == "gaussian":
-        # Log-sum-exp stabilization prevents 0/0 underflow when d >> sigma.
+        # Weighted Mean-Shift with log-sum-exp stabilization against d >> sigma
         inv_2sigma_sq = 0.5 / (sigma * sigma)
         safe_wts = np.where(pos_mask, wts, 1.0)
         log_eff = np.where(
@@ -277,19 +308,18 @@ def _compute_smooth_irls_weights(
         shifted = np.where(pos_mask & finite_max, np.exp(log_eff - safe_max), 0.0)
         return _normalize_weights_safe(shifted, wts)
 
-    # kernel == "umap": scale-invariant floor for b < 1, exact 0 floor for b >= 1
-    eps_sq = (0.01 * sigma) ** 2 if b < 1.0 else 0.0
-    d2_safe = dist_sq + eps_sq
-    d2_b = np.power(d2_safe, b)
-    denom_term = 1.0 + a * d2_b
+    # kernel == "umap": minimizes sum_j w_j * log(1 + a * d_j^(2b));
+    # IRLS weight ~ d^(2(b-1)) / (1 + a * d^(2b)). For b < 1, add a scale-invariant
+    # floor (0.01 * sigma)^2 to avoid the d^(2(b-1)) singularity at d = 0.
+    smooth_sq = (_UMAP_SMOOTH_REL * sigma) ** 2 if b < 1.0 else 0.0
+    d2_safe = dist_sq + smooth_sq
+    denom_term = 1.0 + a * np.power(d2_safe, b)
     if b == 1.0:
         mult = 1.0 / denom_term
     else:
-        mult = np.where(
-            d2_safe > 0.0,
-            np.power(np.where(d2_safe > 0.0, d2_safe, 1.0), b - 1.0) / denom_term,
-            0.0,
-        )
+        pos_d2 = d2_safe > 0.0
+        safe_base = np.where(pos_d2, d2_safe, 1.0)
+        mult = np.where(pos_d2, np.power(safe_base, b - 1.0) / denom_term, 0.0)
     eff = np.where(pos_mask, wts * mult, 0.0)
     return _normalize_weights_safe(eff, wts)
 
@@ -314,9 +344,12 @@ def _step_l1_vardi_zhang(
 ) -> tuple[FloatArray, FloatArray]:
     """Perform one Vardi & Zhang (2000) modified Weiszfeld step for ``kernel='l1'``.
 
-    Handles coinciding points (``y_curr == y_j``) via the exact subgradient
-    optimality test ``||R(y)|| <= eta`` so iterates initialized on a reference
-    neighbor escape cleanly whenever that neighbor is not the geometric median.
+    Partitions neighbors into coinciding points ``S0`` (total weight ``eta``) and
+    non-coinciding points ``S+``. Standard Weiszfeld gives ``t_y = T(y)`` and
+    subgradient ``R(y) = sum_{S+} w_j (y_j - y) / ||y_j - y||``.
+    If ``||R(y)|| <= eta``, ``y`` is the exact global geometric median; otherwise
+    ``gamma = eta / ||R(y)||`` (Vardi & Zhang 2000 Eq. 2.6) shrinks the step so
+    ``y_next = (1 - gamma) * T(y) + gamma * y`` provably decreases the L1 loss.
     """
     pos_mask = wts > 0.0
     diff = nbr_coords - y_curr[:, None, :]  # (m, k, D)
@@ -326,15 +359,13 @@ def _step_l1_vardi_zhang(
     at_pt = pos_mask & (dist <= coincide_tol)
     off_pt = pos_mask & (~at_pt)
 
-    eta = np.sum(np.where(at_pt, wts, 0.0), axis=1)  # (m,)
-    inv_d = np.where(off_pt, wts / np.where(off_pt, dist, 1.0), 0.0)  # (m, k)
-    denom = np.sum(inv_d, axis=1)  # (m,)
+    eta = np.sum(np.where(at_pt, wts, 0.0), axis=1)
+    inv_d = np.where(off_pt, wts / np.where(off_pt, dist, 1.0), 0.0)
+    denom = np.sum(inv_d, axis=1)
 
     safe_denom = np.where(denom > 0.0, denom, 1.0)
     t_y = np.einsum("mk,mkd->md", inv_d, nbr_coords) / safe_denom[:, None]
-    r_vec = np.einsum(
-        "mk,mkd->md", inv_d, diff
-    )  # sum_{j in S+} w_j (y_j - y) / ||y_j - y||
+    r_vec = np.einsum("mk,mkd->md", inv_d, diff)
     r_norm = np.linalg.norm(r_vec, axis=1)
 
     has_off = denom > 0.0
@@ -348,9 +379,8 @@ def _step_l1_vardi_zhang(
     y_moved = (1.0 - gamma)[:, None] * t_y + gamma[:, None] * y_curr
     y_next: FloatArray = np.where(is_optimal_at_pt[:, None], y_curr, y_moved)
 
-    # Effective weights consistent with optimality at y_curr / y_next
-    at_w = np.where(at_pt, wts, 0.0)
-    at_norm = _normalize_weights_safe(at_w, wts)
+    # Effective weights satisfy y_next = sum_j eff_w_j * y_j
+    at_norm = _normalize_weights_safe(np.where(at_pt, wts, 0.0), wts)
     off_norm = np.divide(
         inv_d,
         safe_denom[:, None],
@@ -377,9 +407,9 @@ def _step_umap_b_gt_1(
     """Monotone damped fixed-point step for ``kernel='umap'`` when ``b > 1``.
 
     Because ``log(1 + a * u^b)`` is convex in ``u = d^2`` near 0 for ``b > 1``,
-    undamped IRLS can oscillate. Moving along the descent direction
-    ``p = y_irls - y_curr`` with vectorized backtracking guarantees monotonic
-    decrease of the exact UMAP attractive loss.
+    undamped IRLS can oscillate on symmetric configurations. Trying ``step = 1.0``
+    first and halving along the descent direction ``y_irls - y_curr`` guarantees
+    monotonic decrease of the exact UMAP attractive loss without sacrificing speed.
     """
     diff = nbr_coords - y_curr[:, None, :]
     dist_sq = np.sum(diff * diff, axis=2)
@@ -388,29 +418,49 @@ def _step_umap_b_gt_1(
     eff_w = _compute_smooth_irls_weights(
         wts, dist_sq, kernel="umap", sigma=sigma, a=a, b=b
     )
-    y_target = np.einsum("mk,mkd->md", eff_w, nbr_coords)
-    direction = y_target - y_curr
+    direction = np.einsum("mk,mkd->md", eff_w, nbr_coords) - y_curr
 
     y_best = y_curr.copy()
     improved = np.zeros(y_curr.shape[0], dtype=bool)
-    step = 0.5
-    for _ in range(8):
-        rem = ~improved
-        if not np.any(rem):
+    step = 1.0
+    for _ in range(_BACKTRACK_MAX_HALVINGS):
+        active = ~improved
+        if not np.any(active):
             break
-        cand = y_curr[rem] + step * direction[rem]
-        cand_diff = nbr_coords[rem] - cand[:, None, :]
+        cand = y_curr[active] + step * direction[active]
+        cand_diff = nbr_coords[active] - cand[:, None, :]
         cand_d2 = np.sum(cand_diff * cand_diff, axis=2)
-        cand_loss = _umap_attractive_loss(wts[rem], cand_d2, a, b)
-        better = cand_loss < curr_loss[rem] - 1e-12
-        if np.any(better):
-            rem_idx = np.flatnonzero(rem)
-            acc = rem_idx[better]
-            y_best[acc] = cand[better]
-            improved[acc] = True
+        cand_loss = _umap_attractive_loss(wts[active], cand_d2, a, b)
+        accepted = cand_loss < curr_loss[active] - _BACKTRACK_IMPROVE_TOL
+        if np.any(accepted):
+            active_idx = np.flatnonzero(active)
+            acc_idx = active_idx[accepted]
+            y_best[acc_idx] = cand[accepted]
+            improved[acc_idx] = True
         step *= 0.5
 
     return y_best
+
+
+def _compute_final_eff_weights(
+    y_curr: FloatArray,
+    nbr_coords: FloatArray,
+    wts: FloatArray,
+    *,
+    kernel: KernelType,
+    sigma: float,
+    a: float,
+    b: float,
+) -> FloatArray:
+    """Compute final normalized neighbor weights at converged coordinates ``y_curr``."""
+    if kernel == "l1":
+        _, eff_w = _step_l1_vardi_zhang(y_curr, nbr_coords, wts, sigma)
+        return eff_w
+    diff = nbr_coords - y_curr[:, None, :]
+    dist_sq = np.sum(diff * diff, axis=2)
+    return _compute_smooth_irls_weights(
+        wts, dist_sq, kernel=kernel, sigma=sigma, a=a, b=b
+    )
 
 
 def _run_irls_core(
@@ -427,6 +477,7 @@ def _run_irls_core(
     batch_size: int,
     max_init_neighbors: int,
     compute_effective_weights: bool,
+    random_state: SeedLike = 0,
 ) -> tuple[FloatArray, sparse.csr_matrix | None]:
     """Internal IRLS engine shared by ``project_umap_irls`` and ``project_umap_sgd``."""
     n_query, n_ref = W.shape
@@ -440,6 +491,7 @@ def _run_irls_core(
         kernel=kernel,
         batch_size=batch_size,
         max_init_neighbors=max_init_neighbors,
+        random_state=random_state,
     )
     projected = y_init.copy()
 
@@ -466,11 +518,10 @@ def _run_irls_core(
                     y_curr, nbr_coords, v_wts, sigma=sigma_val, a=a_val, b=b_val
                 )
             else:
-                diff = nbr_coords - y_curr[:, None, :]
-                dist_sq = np.sum(diff * diff, axis=2)
-                eff_w = _compute_smooth_irls_weights(
+                eff_w = _compute_final_eff_weights(
+                    y_curr,
+                    nbr_coords,
                     v_wts,
-                    dist_sq,
                     kernel=kernel,
                     sigma=sigma_val,
                     a=a_val,
@@ -488,32 +539,23 @@ def _run_irls_core(
                 break
 
         if eff_data is not None:
-            if kernel == "l1":
-                _, final_eff_w = _step_l1_vardi_zhang(
-                    y_curr, nbr_coords, v_wts, sigma_val
-                )
-            else:
-                diff = nbr_coords - y_curr[:, None, :]
-                dist_sq = np.sum(diff * diff, axis=2)
-                final_eff_w = _compute_smooth_irls_weights(
-                    v_wts,
-                    dist_sq,
-                    kernel=kernel,
-                    sigma=sigma_val,
-                    a=a_val,
-                    b=b_val,
-                )
+            final_eff_w = _compute_final_eff_weights(
+                y_curr,
+                nbr_coords,
+                v_wts,
+                kernel=kernel,
+                sigma=sigma_val,
+                a=a_val,
+                b=b_val,
+            )
             s_nnz = int(W.indptr[start])
             e_nnz = int(W.indptr[end])
-            # W has no explicit zeros, so v_wts > 0 matches W's CSR nonzeros in order
+            # W has eliminated all zeros after weight_power, so v_wts > 0 matches W.data
             eff_data[s_nnz:e_nnz] = final_eff_w[v_wts > 0.0]
 
         proj_slice[valid] = y_curr
 
-    # Enforce NaN on zero-degree query cells (even when custom init was passed)
-    empty_rows = np.diff(W.indptr) == 0
-    if np.any(empty_rows):
-        projected[empty_rows] = np.nan
+    mask_empty_rows_nan(W, projected)
 
     if eff_data is None:
         return projected, None
@@ -522,6 +564,7 @@ def _run_irls_core(
         (eff_data, W.indices.copy(), W.indptr.copy()),
         shape=(n_query, n_ref),
     )
+    eff_matrix.eliminate_zeros()
     return projected, eff_matrix
 
 
@@ -548,7 +591,7 @@ def project_umap_irls(
     matrix_attr: str | None = None,
     key_added: str | None = None,
     return_details: Literal[False] = False,
-    random_state: int | None = 0,
+    random_state: SeedLike = 0,
 ) -> FloatArray: ...
 
 
@@ -575,8 +618,35 @@ def project_umap_irls(
     matrix_attr: str | None = None,
     key_added: str | None = None,
     return_details: Literal[True],
-    random_state: int | None = 0,
+    random_state: SeedLike = 0,
 ) -> ProjectionResult: ...
+
+
+@overload
+def project_umap_irls(
+    source: SourceLike,
+    ref_umap: RefInputLike | None = None,
+    *,
+    ref_adata: AnnDataLike | None = None,
+    query_adata: AnnDataLike | None = None,
+    kernel: KernelType = "cauchy",
+    sigma: float | None = None,
+    sigma_mult: float = 2.0,
+    a: float | None = None,
+    b: float | None = None,
+    init: IRLSInitType = "kde_mode",
+    init_obsm_key: str | None = None,
+    max_iter: int = 25,
+    tol: float = 1e-4,
+    weight_power: float = 1.0,
+    batch_size: int = 2048,
+    max_init_neighbors: int = 256,
+    obsm_key: str = "X_umap",
+    matrix_attr: str | None = None,
+    key_added: str | None = None,
+    return_details: bool = ...,
+    random_state: SeedLike = 0,
+) -> FloatArray | ProjectionResult: ...
 
 
 def project_umap_irls(
@@ -601,21 +671,21 @@ def project_umap_irls(
     matrix_attr: str | None = None,
     key_added: str | None = None,
     return_details: bool = False,
-    random_state: int | None = 0,
+    random_state: SeedLike = 0,
 ) -> FloatArray | ProjectionResult:
-    """Project query cells onto a reference UMAP via 2D-aware IRLS (Option 2).
+    """Project query cells onto a reference UMAP via 2D-aware IRLS.
 
     Minimizes a robust redescending objective (Cauchy / t-UMAP, Gaussian Mean-Shift,
     UMAP attractive energy, or L1 geometric median) over each query cell's reference
-    neighbors in 2D UMAP space. Unlike linear weighted averaging, distant 2D outlier
-    neighbors have their effective weights smoothly driven toward zero.
+    neighbors in embedding space. Unlike linear weighted averaging, distant 2D
+    outlier neighbors have their effective weights smoothly driven toward zero.
 
     Parameters
     ----------
     source : MatrixLike | CellMapperLike
         A ``(n_query, n_ref)`` bipartite weighted adjacency matrix (or optionally a
         fitted ``CellMapper``-like object).
-    ref_umap : ArrayLike | AnnDataLike | None, default=None
+    ref_umap : CoordsLike | AnnDataLike | None, default=None
         Reference UMAP coordinates of shape ``(n_ref, n_dims)``, or a reference
         ``AnnData`` object (reads ``.obsm[obsm_key]``). Alternative to ``ref_adata``.
     ref_adata : AnnDataLike | None, default=None
@@ -634,7 +704,7 @@ def project_umap_irls(
     a, b : float | None, default=None
         Curve parameters for ``kernel="umap"``. If omitted, ``b=0.9`` and
         ``a = 1.0 / (sigma ** (2 * b))``.
-    init : str | ArrayLike, default="kde_mode"
+    init : str | CoordsLike, default="kde_mode"
         One of ``{"kde_mode", "medoid", "top_neighbor", "weighted_mean",
         "query_obsm"}`` or a custom ``(n_query, n_dims)`` array.
     init_obsm_key : str | None, default=None
@@ -655,12 +725,13 @@ def project_umap_irls(
     matrix_attr : str | None, default=None
         Explicit attribute name when extracting the matrix from a wrapper object.
     key_added : str | None, default=None
-        If provided, writes projected coordinates to ``query_adata.obsm[key_added]``.
+        If provided, writes a copy of projected coordinates to
+        ``query_adata.obsm[key_added]``.
     return_details : bool, default=False
         If ``True``, return a :class:`ProjectionResult` including the final
         2D-reweighted sparse matrix ``effective_weights`` and per-cell diagnostics.
-    random_state : int | None, default=0
-        Random seed used during subsampled scale estimation.
+    random_state : int | np.random.Generator | None, default=0
+        Random seed or Generator used during subsampled scale estimation.
 
     Returns
     -------
@@ -669,22 +740,16 @@ def project_umap_irls(
         :class:`ProjectionResult` when ``return_details=True``.
     """
     valid_kernel = _validate_kernel(kernel)
-    if max_iter < 0:
-        raise ValueError(f"`max_iter` must be non-negative, got {max_iter}.")
-    if tol < 0.0:
-        raise ValueError(f"`tol` must be non-negative, got {tol}.")
-    if batch_size <= 0:
-        raise ValueError(f"`batch_size` must be positive, got {batch_size}.")
-    if max_init_neighbors <= 0:
-        raise ValueError(
-            f"`max_init_neighbors` must be positive, got {max_init_neighbors}."
-        )
-    if sigma is not None and sigma <= 0.0:
-        raise ValueError(f"`sigma` must be positive, got {sigma}.")
-    if a is not None and a <= 0.0:
-        raise ValueError(f"`a` must be positive, got {a}.")
-    if b is not None and b <= 0.0:
-        raise ValueError(f"`b` must be positive, got {b}.")
+    if isinstance(init, str):
+        _validate_base_init_str(init, allowed_extra=("query_obsm",))
+    max_it = require_non_negative_int("max_iter", max_iter)
+    tol_val = require_non_negative("tol", tol)
+    batch_cap = require_positive_int("batch_size", batch_size)
+    nbr_cap = require_positive_int("max_init_neighbors", max_init_neighbors)
+    mult_val = require_positive("sigma_mult", sigma_mult)
+    sigma_opt = require_positive("sigma", sigma) if sigma is not None else None
+    a_opt = require_positive("a", a) if a is not None else None
+    b_opt = require_positive("b", b) if b is not None else None
 
     W, ref_coords, resolved_query_adata = extract_bipartite_inputs(
         source,
@@ -697,27 +762,27 @@ def project_umap_irls(
     )
     validate_query_adata_for_write(resolved_query_adata, key_added)
 
-    sigma_val = (
-        float(sigma)
-        if sigma is not None
-        else estimate_umap_scale(
-            ref_coords,
-            W,
-            sigma_mult=sigma_mult,
-            random_state=random_state,
-        )
-    )
-
-    b_val = 0.9 if b is None else float(b)
-    a_val = (1.0 / (sigma_val ** (2.0 * b_val))) if a is None else float(a)
-
-    init_resolved: BaseInitType = resolve_query_obsm_init(
+    init_resolved, init_label = resolve_query_obsm_init(
         init,
         default_init="kde_mode",
         init_obsm_key=init_obsm_key,
         query_adata=resolved_query_adata,
         obsm_key=obsm_key,
     )
+
+    sigma_val = (
+        sigma_opt
+        if sigma_opt is not None
+        else estimate_umap_scale(
+            ref_coords,
+            W,
+            sigma_mult=mult_val,
+            random_state=random_state,
+        )
+    )
+
+    b_val = 0.9 if b_opt is None else b_opt
+    a_val = (1.0 / (sigma_val ** (2.0 * b_val))) if a_opt is None else a_opt
 
     projected, eff_matrix = _run_irls_core(
         W,
@@ -727,11 +792,12 @@ def project_umap_irls(
         a_val=a_val,
         b_val=b_val,
         init=init_resolved,
-        max_iter=max_iter,
-        tol=tol,
-        batch_size=batch_size,
-        max_init_neighbors=max_init_neighbors,
+        max_iter=max_it,
+        tol=tol_val,
+        batch_size=batch_cap,
+        max_init_neighbors=nbr_cap,
         compute_effective_weights=return_details,
+        random_state=random_state,
     )
 
     if key_added is not None:
@@ -746,7 +812,7 @@ def project_umap_irls(
         projected,
         sigma=sigma_val,
         effective_weights=eff_matrix,
-        batch_size=batch_size,
+        batch_size=batch_cap,
     )
     return ProjectionResult(
         embedding=projected,
@@ -758,9 +824,9 @@ def project_umap_irls(
             "sigma": sigma_val,
             "a": a_val,
             "b": b_val,
-            "init": init if isinstance(init, str) else "custom",
-            "max_iter": max_iter,
-            "tol": tol,
+            "init": init_label,
+            "max_iter": max_it,
+            "tol": tol_val,
             "weight_power": weight_power,
         },
         diagnostics=diagnostics,

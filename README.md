@@ -92,8 +92,8 @@ Supported kernels (`kernel=...`):
 | :--- | :--- | :--- |
 | `"cauchy"` *(default)* | $\sum_j w_{ij} \log(1 + d_{ij}^2 / \sigma^2)$ | Exact *t*-UMAP attractive loss; smooth outlier rejection |
 | `"gaussian"` | $-\sum_j w_{ij} \exp(-d_{ij}^2 / 2\sigma^2)$ | Weighted Gaussian Mean-Shift (log-sum-exp stabilized); sharper outlier rejection |
-| `"umap"` | $\sum_j w_{ij} \log(1 + a d_{ij}^{2b})$ | Exact UMAP attractive loss (monotone damped updates when $b > 1$) |
-| `"l1"` | $\sum_j w_{ij} \|y - y_j^{\text{ref}}\|_2$ | Exact weighted geometric median via Vardi–Zhang modified Weiszfeld |
+| `"umap"` | $\sum_j w_{ij} \log(1 + a d_{ij}^{2b})$ | UMAP attractive loss (scale-invariant smoothing for $b < 1$; monotone backtracking for $b > 1$) |
+| `"l1"` | $\sum_j w_{ij} \|y - y_j^{\text{ref}}\|_2$ | Weighted geometric median via Vardi–Zhang modified Weiszfeld (only init/tol use $\sigma$) |
 
 - **Automatic bandwidth calibration:** When `sigma=None`, `estimate_umap_scale` automatically infers a scale-invariant $\sigma$ from the local 2D neighborhood radius of `ref_umap` and `W` (using `random_state` when subsampling >5,000 cells).
 - **Mode-seeking initialization:** Defaults to `init="kde_mode"`, selecting the reference neighbor with the highest weighted 2D kernel density among each cell's neighbors so split clusters snap cleanly to the dominant mode.

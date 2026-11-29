@@ -57,7 +57,7 @@ When you run `uwot::umap_transform()` in R or `umap.transform()` in Python, the 
    Now update the cell's 2D position iteratively. At each step, any neighbor that is close in 2D keeps its full latent weight, while any neighbor that sits far away in 2D gets its weight smoothly reduced toward **zero**.
    - With `kernel="cauchy"` (default), distant outliers fade away gently and reliably (matching the attractive half of UMAP).
    - With `kernel="gaussian"` (Mean-Shift), distant outliers are cut off even more sharply.
-   - With `kernel="l1"`, the cell moves to the exact 2D weighted geometric median (no bandwidth parameter needed).
+   - With `kernel="l1"`, the cell moves to the exact 2D weighted geometric median (the objective itself has no bandwidth parameter, though `kde_mode` initialization and stopping tolerance still use $\sigma$).
 3. **Result:** Fast (milliseconds for tens of thousands of cells), never drops cells into empty space, and returns the **cleaned weight matrix** (`effective_weights`) showing which neighbors actually contributed.
 
 *Trade-off:* Because Option 2 keeps only the attractive pull (without Option 1's negative-sampling repulsion), query points can still slightly tighten toward local peaks inside dense clusters.
@@ -177,7 +177,7 @@ Because redescending objectives (both Option 1's UMAP cross-entropy and Option 2
 
 $$j^* = \arg\max_{j \in \mathcal{N}(i)} \sum_{m \in \mathcal{N}(i)} w_{im} K_\sigma\!\big(y_j^{\text{ref}}, y_m^{\text{ref}}\big), \qquad y_i^{(0)} = y_{j^*}^{\text{ref}}$$
 
-places every query cell inside the basin of attraction of its dominant 2D neighbor mode before IRLS or SGD refinement. Pairwise squared distances are computed via centered Gram matrices (sub-chunked to cap peak memory at ~64 MB without materializing a 4D `(m, k, k, D)` tensor).
+places every query cell inside the basin of attraction of its dominant 2D neighbor mode before IRLS or SGD refinement. Pairwise squared distances are computed via centered Gram matrices (sub-chunked to keep peak memory around ~130 MB at `k=256` without materializing a 4D `(m, k, k, D)` tensor).
 
 ---
 

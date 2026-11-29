@@ -55,6 +55,19 @@ def project_umap(
 ) -> ProjectionResult: ...
 
 
+@overload
+def project_umap(
+    source: SourceLike,
+    ref_umap: RefInputLike | None = None,
+    *,
+    ref_adata: AnnDataLike | None = None,
+    query_adata: AnnDataLike | None = None,
+    method: ProjectionMethod = "sgd",
+    return_details: bool = ...,
+    **kwargs: Any,
+) -> FloatArray | ProjectionResult: ...
+
+
 def project_umap(
     source: SourceLike,
     ref_umap: RefInputLike | None = None,
@@ -65,14 +78,14 @@ def project_umap(
     return_details: bool = False,
     **kwargs: Any,
 ) -> FloatArray | ProjectionResult:
-    """Unified entry point for Option 1 (``method="sgd"``) and Option 2 (``"irls"``).
+    """Unified entry point for bipartite UMAP SGD and 2D-aware IRLS projection.
 
     Parameters
     ----------
     source : MatrixLike | CellMapperLike
         A ``(n_query, n_ref)`` bipartite weighted adjacency matrix (or optionally a
         fitted ``CellMapper``-like object).
-    ref_umap : ArrayLike | AnnDataLike | None, default=None
+    ref_umap : CoordsLike | AnnDataLike | None, default=None
         Reference UMAP coordinates of shape ``(n_ref, n_dims)``, or a reference
         ``AnnData`` object (reads ``.obsm[obsm_key]``). Alternative to ``ref_adata``.
     ref_adata : AnnDataLike | None, default=None
@@ -82,9 +95,8 @@ def project_umap(
         (``init="query_obsm"`` / ``init_obsm_key``) and storing results in
         ``query_adata.obsm[key_added]``.
     method : {"sgd", "irls"}, default="sgd"
-        - ``"sgd"`` (Option 1): Fixed-reference bipartite UMAP SGD layout optimization.
-        - ``"irls"`` (Option 2): 2D-geometry-aware non-linear IRLS (Cauchy / Gaussian /
-          UMAP / L1 mode-seeking).
+        - ``"sgd"``: Fixed-reference bipartite UMAP SGD layout optimization.
+        - ``"irls"``: 2D-geometry-aware non-linear IRLS (Cauchy / Gaussian / UMAP / L1).
     return_details : bool, default=False
         If ``True``, return a :class:`ProjectionResult` with diagnostics.
     **kwargs
@@ -102,39 +114,21 @@ def project_umap(
         If ``method`` is neither ``"sgd"`` nor ``"irls"``, or if inputs fail validation.
     """
     if method == "sgd":
-        if return_details:
-            return project_umap_sgd(
-                source,
-                ref_umap,
-                ref_adata=ref_adata,
-                query_adata=query_adata,
-                return_details=True,
-                **kwargs,
-            )
         return project_umap_sgd(
             source,
             ref_umap,
             ref_adata=ref_adata,
             query_adata=query_adata,
-            return_details=False,
+            return_details=return_details,
             **kwargs,
         )
     if method == "irls":
-        if return_details:
-            return project_umap_irls(
-                source,
-                ref_umap,
-                ref_adata=ref_adata,
-                query_adata=query_adata,
-                return_details=True,
-                **kwargs,
-            )
         return project_umap_irls(
             source,
             ref_umap,
             ref_adata=ref_adata,
             query_adata=query_adata,
-            return_details=False,
+            return_details=return_details,
             **kwargs,
         )
     raise ValueError(f"Unknown method='{method}'. Expected 'sgd' or 'irls'.")

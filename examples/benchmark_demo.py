@@ -1,4 +1,4 @@
-"""Synthetic benchmark comparing linear averaging vs Option 2 (IRLS) vs Option 1 (SGD).
+"""Synthetic benchmark comparing linear averaging vs 2D-aware IRLS vs Bipartite SGD.
 
 Evaluates four failure modes of linear UMAP projection:
 1. Outlier reference neighbors (e.g., UMAP tearing / noisy edges to distant islands)
@@ -10,6 +10,7 @@ Evaluates four failure modes of linear UMAP projection:
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -23,8 +24,7 @@ from umap_transfer import (
     project_umap_irls,
     project_umap_sgd,
 )
-
-FloatArray = NDArray[np.float64]
+from umap_transfer._types import FloatArray
 
 
 @dataclass
@@ -39,13 +39,10 @@ def _build_synthetic_atlas(
     """Build a 2D reference UMAP with 2 globular clusters + 1 non-convex ring."""
     rng = np.random.default_rng(seed)
 
-    n_a = 400
+    n_a, n_b, n_c = 400, 400, 400
     cluster_a = rng.normal(loc=[-8.0, 0.0], scale=1.1, size=(n_a, 2))
-
-    n_b = 400
     cluster_b = rng.normal(loc=[8.0, 0.0], scale=1.1, size=(n_b, 2))
 
-    n_c = 400
     angles = rng.uniform(0.0, 2.0 * np.pi, size=n_c)
     radii = rng.normal(loc=3.0, scale=0.22, size=n_c)
     cluster_c = np.column_stack([radii * np.cos(angles), 10.0 + radii * np.sin(angles)])
@@ -59,49 +56,50 @@ def _build_synthetic_atlas(
     data: list[float] = []
     true_pos: list[FloatArray] = []
     scenario: list[str] = []
-    q_idx = 0
+
+    def add_cell(
+        nbrs: NDArray[np.intp],
+        wts: FloatArray,
+        pt: FloatArray,
+        label: str,
+    ) -> None:
+        q_idx = len(true_pos)
+        norm_wts = wts / float(wts.sum())
+        rows.extend([q_idx] * len(nbrs))
+        cols.extend(nbrs.tolist())
+        data.extend(norm_wts.tolist())
+        true_pos.append(pt)
+        scenario.append(label)
 
     # Scenario 1: 150 query cells in Cluster A with 3 high-weight outliers in Cluster B
     for _ in range(150):
         pt = rng.normal(loc=[-8.0, 0.0], scale=1.1, size=2)
         _, local_nbrs = tree_a.query(pt, k=12)
         outliers = n_a + rng.choice(n_b, size=3, replace=False)
-        nbrs = np.concatenate([local_nbrs, outliers])
-        wts = np.concatenate([np.linspace(1.0, 0.5, 12), np.full(3, 0.8)])
-        wts /= wts.sum()
-        rows.extend([q_idx] * len(nbrs))
-        cols.extend(nbrs.tolist())
-        data.extend(wts.tolist())
-        true_pos.append(pt)
-        scenario.append("outlier_in_cluster")
-        q_idx += 1
+        add_cell(
+            np.concatenate([local_nbrs, outliers]),
+            np.concatenate([np.linspace(1.0, 0.5, 12), np.full(3, 0.8)]),
+            pt,
+            "outlier_in_cluster",
+        )
 
     # Scenario 2: 100 query cells split 60%/40% between Cluster A and Cluster B
     for _ in range(100):
         pt = rng.normal(loc=[-8.0, 0.0], scale=0.8, size=2)
         _, nbrs_a = tree_a.query(pt, k=9)
         nbrs_b = n_a + rng.choice(n_b, size=6, replace=False)
-        nbrs = np.concatenate([nbrs_a, nbrs_b])
-        wts = np.concatenate([np.full(9, 0.60 / 9.0), np.full(6, 0.40 / 6.0)])
-        rows.extend([q_idx] * len(nbrs))
-        cols.extend(nbrs.tolist())
-        data.extend(wts.tolist())
-        true_pos.append(pt)
-        scenario.append("split_60_40")
-        q_idx += 1
+        add_cell(
+            np.concatenate([nbrs_a, nbrs_b]),
+            np.concatenate([np.full(9, 0.60 / 9.0), np.full(6, 0.40 / 6.0)]),
+            pt,
+            "split_60_40",
+        )
 
     # Scenario 3: 150 clean query cells on Cluster A (measures spread/shrinkage)
     for _ in range(150):
         pt = rng.normal(loc=[-8.0, 0.0], scale=1.1, size=2)
         _, nbrs = tree_a.query(pt, k=20)
-        wts = np.linspace(1.0, 0.3, 20)
-        wts /= wts.sum()
-        rows.extend([q_idx] * len(nbrs))
-        cols.extend(nbrs.tolist())
-        data.extend(wts.tolist())
-        true_pos.append(pt)
-        scenario.append("clean_spread")
-        q_idx += 1
+        add_cell(nbrs, np.linspace(1.0, 0.3, 20), pt, "clean_spread")
 
     # Scenario 4: 150 query cells on the non-convex ring + 2 opposite-side outlier edges
     for _ in range(150):
@@ -111,18 +109,23 @@ def _build_synthetic_atlas(
         _, local_c = tree_c.query(pt, k=13)
         opp_pt = np.array([-r * np.cos(ang), 10.0 - r * np.sin(ang)], dtype=np.float64)
         _, opp_c = tree_c.query(opp_pt, k=2)
-        nbrs = (n_a + n_b) + np.concatenate([local_c, opp_c])
-        wts = np.concatenate([np.linspace(1.0, 0.5, 13), np.full(2, 0.9)])
-        wts /= wts.sum()
-        rows.extend([q_idx] * len(nbrs))
-        cols.extend(nbrs.tolist())
-        data.extend(wts.tolist())
-        true_pos.append(pt)
-        scenario.append("ring_with_outliers")
-        q_idx += 1
+        add_cell(
+            (n_a + n_b) + np.concatenate([local_c, opp_c]),
+            np.concatenate([np.linspace(1.0, 0.5, 13), np.full(2, 0.9)]),
+            pt,
+            "ring_with_outliers",
+        )
 
-    W = sparse.csr_matrix((data, (rows, cols)), shape=(q_idx, ref_umap.shape[0]))
+    W = sparse.csr_matrix(
+        (data, (rows, cols)), shape=(len(true_pos), ref_umap.shape[0])
+    )
     return W, ref_umap, np.asarray(true_pos, dtype=np.float64), np.asarray(scenario)
+
+
+def _run_timed(fn: Callable[[], FloatArray]) -> tuple[FloatArray, float]:
+    t0 = time.perf_counter()
+    emb = fn()
+    return emb, time.perf_counter() - t0
 
 
 def main() -> None:
@@ -132,59 +135,46 @@ def main() -> None:
     ref_adata = _MockAnnData(n_obs=ref_umap.shape[0], obsm={"X_umap": ref_umap})
     query_adata = _MockAnnData(n_obs=W.shape[0])
 
-    methods: dict[str, tuple[FloatArray, float]] = {}
-
-    t0 = time.perf_counter()
-    methods["Linear (weighted avg)"] = (
-        linear_weighted_average(W, ref_umap),
-        time.perf_counter() - t0,
-    )
-
-    t0 = time.perf_counter()
-    res_cauchy = project_umap_irls(
-        W,
-        ref_adata=ref_adata,
-        query_adata=query_adata,
-        kernel="cauchy",
-        key_added="X_umap_cauchy",
-        return_details=True,
-    )
-    methods["Option 2: Cauchy IRLS"] = (res_cauchy.embedding, time.perf_counter() - t0)
-
-    t0 = time.perf_counter()
-    res_gauss = project_umap_irls(
-        W,
-        ref_adata=ref_adata,
-        query_adata=query_adata,
-        kernel="gaussian",
-        key_added="X_umap_gauss",
-        return_details=True,
-    )
-    methods["Option 2: Gaussian Mean-Shift"] = (
-        res_gauss.embedding,
-        time.perf_counter() - t0,
-    )
-
-    t0 = time.perf_counter()
-    res_sgd = project_umap_sgd(
-        W,
-        ref_adata=ref_adata,
-        query_adata=query_adata,
-        n_epochs=100,
-        min_dist=0.1,
-        spread=1.0,
-        key_added="X_umap_sgd",
-        return_details=True,
-        random_state=42,
-    )
-    methods["Option 1: Bipartite UMAP SGD"] = (
-        res_sgd.embedding,
-        time.perf_counter() - t0,
-    )
+    # Time plain projection calls (without diagnostics overhead) for fair comparison
+    methods: dict[str, tuple[FloatArray, float]] = {
+        "Linear (weighted avg)": _run_timed(
+            lambda: linear_weighted_average(W, ref_umap)
+        ),
+        "Bipartite UMAP SGD": _run_timed(
+            lambda: project_umap_sgd(
+                W,
+                ref_adata=ref_adata,
+                query_adata=query_adata,
+                n_epochs=100,
+                min_dist=0.1,
+                spread=1.0,
+                key_added="X_umap_sgd",
+                random_state=42,
+            )
+        ),
+        "Cauchy IRLS": _run_timed(
+            lambda: project_umap_irls(
+                W,
+                ref_adata=ref_adata,
+                query_adata=query_adata,
+                kernel="cauchy",
+                key_added="X_umap_cauchy",
+            )
+        ),
+        "Gaussian Mean-Shift": _run_timed(
+            lambda: project_umap_irls(
+                W,
+                ref_adata=ref_adata,
+                query_adata=query_adata,
+                kernel="gaussian",
+                key_added="X_umap_gauss",
+            )
+        ),
+    }
 
     print(f"Dataset: n_ref={ref_umap.shape[0]}, n_query={W.shape[0]}, nnz={W.nnz}\n")
     header = (
-        f"{'Method':<30} | {'Time(s)':>7} | "
+        f"{'Method':<24} | {'Time(s)':>7} | "
         f"{'Outlier Err':>11} | {'Split Err':>9} | "
         f"{'Ring Off-Manif':>14} | {'Spread Ratio':>12}"
     )
@@ -210,7 +200,7 @@ def main() -> None:
         spread_ratio = proj_clean_std / true_clean_std
 
         print(
-            f"{name:<30} | {elapsed:>7.3f} | "
+            f"{name:<24} | {elapsed:>7.3f} | "
             f"{out_err:>11.3f} | {split_err:>9.3f} | "
             f"{ring_err:>14.3f} | {spread_ratio:>12.3f}"
         )

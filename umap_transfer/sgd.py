@@ -1,4 +1,4 @@
-"""Option 1: Direct bipartite UMAP SGD layout optimization (uwot / umap-learn style)."""
+"""Direct bipartite UMAP SGD layout optimization (uwot / umap-learn style)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import functools
 import inspect
 import warnings
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Literal, cast, overload
 
 import numpy as np
@@ -20,6 +21,7 @@ from ._types import (
     IntArray,
     KernelType,
     RefInputLike,
+    SeedLike,
     SGDInitType,
     SourceLike,
     WeightNormType,
@@ -30,12 +32,29 @@ from .io import (
     estimate_umap_scale,
     extract_bipartite_inputs,
     iter_adaptive_csr_batches,
+    mask_empty_rows_nan,
     pack_csr_batch,
+    require_non_negative,
+    require_non_negative_int,
+    require_positive,
+    require_positive_int,
     resolve_query_obsm_init,
     store_in_query_adata,
     validate_query_adata_for_write,
 )
-from .irls import _run_irls_core, _validate_kernel, initialize_query_embedding
+from .irls import (
+    _run_irls_core,
+    _validate_base_init_str,
+    _validate_kernel,
+    initialize_query_embedding,
+)
+
+_DEFAULT_UMAP_B = 0.9
+_SGD_INIT_IRLS_MAX_ITER = 10
+_DEFAULT_SIGMA_MULT = 2.0
+_UMAP_REPULSION_EPS = 0.001  # umap-learn repulsion denominator stabilizer
+_SCALE_WARN_LOW = 0.05
+_SCALE_WARN_HIGH = 20.0
 
 _NumbaKernelFn = Callable[
     [
@@ -55,6 +74,45 @@ _NumbaKernelFn = Callable[
     ],
     FloatArray,
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class _SGDParams:
+    """Validated internal bundle of bipartite SGD optimization hyperparameters."""
+
+    n_epochs: int
+    a: float
+    b: float
+    gamma: float
+    learning_rate: float
+    negative_sample_rate: float
+    clip_value: float
+    normalize_schedule: bool
+    batch_size: int
+    random_state: SeedLike
+
+    def __post_init__(self) -> None:
+        require_non_negative_int("n_epochs", self.n_epochs)
+        require_positive("a", self.a)
+        require_positive("b", self.b)
+        require_non_negative("repulsion_strength", self.gamma)
+        require_non_negative("learning_rate", self.learning_rate)
+        require_positive("negative_sample_rate", self.negative_sample_rate)
+        require_positive("clip_value", self.clip_value)
+        require_positive_int("batch_size", self.batch_size)
+
+
+@functools.lru_cache(maxsize=64)
+def _fit_ab_cached(spread: float, min_dist: float) -> tuple[float, float]:
+    def curve(x: FloatArray, a: float, b: float) -> FloatArray:
+        return 1.0 / (1.0 + a * np.power(x, 2.0 * b))
+
+    xv: FloatArray = np.linspace(0.0, spread * 3.0, 300, dtype=np.float64)
+    yv: FloatArray = np.zeros(xv.shape, dtype=np.float64)
+    yv[xv < min_dist] = 1.0
+    yv[xv >= min_dist] = np.exp(-(xv[xv >= min_dist] - min_dist) / spread)
+    params, _ = curve_fit(curve, xv, yv, p0=(1.0, 1.0), bounds=(0.0, np.inf))
+    return float(params[0]), float(params[1])
 
 
 def find_ab_params(spread: float = 1.0, min_dist: float = 0.1) -> tuple[float, float]:
@@ -77,25 +135,13 @@ def find_ab_params(spread: float = 1.0, min_dist: float = 0.1) -> tuple[float, f
     tuple[float, float]
         Fitted ``(a, b)`` curve parameters.
     """
-    if spread <= 0.0:
-        raise ValueError(f"`spread` must be positive, got {spread}.")
-    if min_dist < 0.0:
-        raise ValueError(f"`min_dist` must be non-negative, got {min_dist}.")
-    if min_dist >= 3.0 * spread:
+    sp = require_positive("spread", spread)
+    md = require_non_negative("min_dist", min_dist)
+    if md >= 3.0 * sp:
         raise ValueError(
-            f"`min_dist` ({min_dist}) must be strictly smaller than "
-            f"3 * spread ({3.0 * spread})."
+            f"`min_dist` ({md}) must be strictly smaller than 3 * spread ({3.0 * sp})."
         )
-
-    def curve(x: FloatArray, a: float, b: float) -> FloatArray:
-        return 1.0 / (1.0 + a * np.power(x, 2.0 * b))
-
-    xv: FloatArray = np.linspace(0.0, spread * 3.0, 300, dtype=np.float64)
-    yv: FloatArray = np.zeros(xv.shape, dtype=np.float64)
-    yv[xv < min_dist] = 1.0
-    yv[xv >= min_dist] = np.exp(-(xv[xv >= min_dist] - min_dist) / spread)
-    params, _ = curve_fit(curve, xv, yv, p0=(1.0, 1.0), bounds=(0.0, np.inf))
-    return float(params[0]), float(params[1])
+    return _fit_ab_cached(sp, md)
 
 
 def make_epochs_per_sample(
@@ -103,8 +149,13 @@ def make_epochs_per_sample(
     n_epochs: int,
     *,
     normalize: bool = True,
+    max_weight: float | None = None,
 ) -> FloatArray:
     """Convert positive edge weights into UMAP's ``epochs_per_sample`` schedule.
+
+    Edges with ``n_samples = n_epochs * scaled_weight < 1.0`` would fire fewer
+    than once over ``n_epochs`` (including subnormal underflows) and are marked
+    inactive with ``-1.0``.
 
     Parameters
     ----------
@@ -113,30 +164,33 @@ def make_epochs_per_sample(
     n_epochs : int
         Total number of optimization epochs.
     normalize : bool, default=True
-        If ``True``, scales weights by ``max(weights)`` so the strongest edge fires
-        once per epoch. If ``False``, treats weights as already in ``(0, 1]``
-        (clamped at ``1.0``) without rescaling by the global maximum.
+        If ``True``, scales weights by ``max_weight`` (or ``max(weights)``) so the
+        strongest edge fires once per epoch. If ``False``, treats weights as already
+        in ``(0, 1]`` (clamped at ``1.0``) without rescaling by the global maximum.
+    max_weight : float | None, default=None
+        Optional global maximum weight used when computing schedules batch by batch.
 
     Returns
     -------
     FloatArray
         Per-edge ``epochs_per_sample`` array with ``-1.0`` marking inactive edges.
     """
+    n_ep = require_non_negative_int("n_epochs", n_epochs)
     result: FloatArray = np.full(weights.shape, -1.0, dtype=np.float64)
-    if weights.size == 0 or n_epochs <= 0:
+    if weights.size == 0 or n_ep == 0:
         return result
 
     if normalize:
-        max_w = float(np.max(weights))
-        if max_w <= 0.0:
+        max_w = float(np.max(weights)) if max_weight is None else float(max_weight)
+        if not np.isfinite(max_w) or max_w <= 0.0:
             return result
         scaled = weights / max_w
     else:
         scaled = np.minimum(weights, 1.0)
 
-    n_samples = float(n_epochs) * scaled
-    pos = n_samples >= 1.0
-    result[pos] = float(n_epochs) / n_samples[pos]
+    n_samples = float(n_ep) * scaled
+    is_active = n_samples >= 1.0
+    result[is_active] = float(n_ep) / n_samples[is_active]
     return result
 
 
@@ -153,7 +207,6 @@ def _normalize_bipartite_weights(
         return W_out, False
 
     if weight_norm == "row_max":
-        # Safe for csr_matrix; row_max per query cell
         row_max = np.asarray(W_out.max(axis=1).toarray(), dtype=np.float64).ravel()
         inv = np.zeros_like(row_max)
         pos = row_max > 0.0
@@ -173,123 +226,185 @@ def _normalize_bipartite_weights(
     )
 
 
-def _optimize_bipartite_numpy(
-    head_embedding: FloatArray,
-    tail_embedding: FloatArray,
+def _count_active_edges(
     W: sparse.csr_matrix,
-    *,
     n_epochs: int,
+    *,
+    normalize_schedule: bool,
+) -> int:
+    """Count how many edges in ``W`` will fire at least once over ``n_epochs``."""
+    if W.nnz == 0 or n_epochs <= 0:
+        return 0
+    ep = make_epochs_per_sample(
+        np.asarray(W.data, dtype=np.float64),
+        n_epochs,
+        normalize=normalize_schedule,
+    )
+    return int(np.sum(ep > 0.0))
+
+
+# ---------------------------------------------------------------------------
+# Pure-NumPy vectorized bipartite SGD backend
+# ---------------------------------------------------------------------------
+
+
+def _apply_attractive_step(
+    y_batch: FloatArray,
+    ref_coords: FloatArray,
+    active_idx: IntArray,
+    ref_neighbors: IntArray,
+    *,
+    alpha: float,
+    a: float,
+    b: float,
+    clip_value: float,
+) -> None:
+    """Apply UMAP attractive update: g = -2ab d^(2b-2) / (1 + a d^(2b)) * (y - y_j)."""
+    diff = y_batch[active_idx] - ref_coords[ref_neighbors]
+    dist_sq = np.sum(diff * diff, axis=1)
+    has_pos_dist = dist_sq > 0.0
+    if not np.any(has_pos_dist):
+        return
+    d2 = dist_sq[has_pos_dist]
+    grad_coeff = (-2.0 * a * b * np.power(d2, b - 1.0)) / (1.0 + a * np.power(d2, b))
+    delta = np.clip(grad_coeff[:, None] * diff[has_pos_dist], -clip_value, clip_value)
+    y_batch[active_idx[has_pos_dist]] += alpha * delta
+
+
+def _apply_repulsive_steps(
+    y_batch: FloatArray,
+    ref_coords: FloatArray,
+    active_idx: IntArray,
+    n_neg_per_cell: IntArray,
+    *,
+    alpha: float,
     a: float,
     b: float,
     gamma: float,
-    initial_alpha: float,
-    negative_sample_rate: float,
     clip_value: float,
-    normalize_schedule: bool,
-    batch_size: int,
-    random_state: int | None,
+    rng: np.random.Generator,
+) -> None:
+    """Apply UMAP repulsive step: 2*gamma*b / ((0.001 + d^2)(1 + a d^(2b))) * diff."""
+    max_neg = int(n_neg_per_cell.max()) if n_neg_per_cell.size > 0 else 0
+    if max_neg <= 0:
+        return
+    n_ref = ref_coords.shape[0]
+    two_gamma_b = 2.0 * gamma * b
+
+    for step_idx in range(max_neg):
+        sub_idx = active_idx[step_idx < n_neg_per_cell]
+        neg_ref = rng.integers(0, n_ref, size=sub_idx.size)
+        diff_neg = y_batch[sub_idx] - ref_coords[neg_ref]
+        neg_dist_sq = np.sum(diff_neg * diff_neg, axis=1)
+        has_pos_dist = neg_dist_sq > 0.0
+        if not np.any(has_pos_dist):
+            continue
+        d2 = neg_dist_sq[has_pos_dist]
+        repulsive_coeff = two_gamma_b / (
+            (_UMAP_REPULSION_EPS + d2) * (1.0 + a * np.power(d2, b))
+        )
+        repulsive_delta = np.clip(
+            repulsive_coeff[:, None] * diff_neg[has_pos_dist],
+            -clip_value,
+            clip_value,
+        )
+        y_batch[sub_idx[has_pos_dist]] += alpha * repulsive_delta
+
+
+def _optimize_bipartite_numpy(
+    query_embedding: FloatArray,
+    ref_coords: FloatArray,
+    W: sparse.csr_matrix,
+    params: _SGDParams,
 ) -> FloatArray:
     """Fixed-reference bipartite UMAP SGD vectorized across query cells in pure NumPy.
 
-    Because ``tail_embedding`` (the reference UMAP) is held fixed, every query cell
-    evolves independently. Uses 1-indexed epochs ``1 .. n_epochs`` so ``n_epochs=1``
-    performs one full pass and ``negative_sample_rate < 1`` stays non-negative.
+    Because ``ref_coords`` is held fixed, every query cell evolves independently.
+    Uses 1-indexed epochs ``1 .. n_epochs`` with ``next_sample = epochs_per_sample``
+    and ``next_neg = 0`` so ``n_epochs=1`` executes a full update pass and
+    ``negative_sample_rate < 1`` stays non-negative.
     """
-    n_query = head_embedding.shape[0]
-    n_ref = tail_embedding.shape[0]
-    embedding = head_embedding.astype(np.float64, copy=True)
+    n_query = query_embedding.shape[0]
+    n_ref = ref_coords.shape[0]
+    embedding = query_embedding.astype(np.float64, copy=True)
 
-    if n_query == 0 or n_ref == 0 or n_epochs <= 0 or W.nnz == 0:
+    if n_query == 0 or n_ref == 0 or params.n_epochs <= 0 or W.nnz == 0:
         return embedding
 
-    rng = np.random.default_rng(random_state)
+    rng = np.random.default_rng(params.random_state)
     global_max_w = float(W.data.max())
     if global_max_w <= 0.0:
         return embedding
 
-    two_a_b = 2.0 * a * b
-    two_gamma_b = 2.0 * gamma * b
-
-    for start, end in iter_adaptive_csr_batches(W, max_batch_rows=batch_size):
+    for start, end in iter_adaptive_csr_batches(W, max_batch_rows=params.batch_size):
         inds, wts, valid = pack_csr_batch(W, start, end)
         k_batch = inds.shape[1]
         if k_batch == 0 or not np.any(valid):
             continue
 
-        scaled = (wts / global_max_w) if normalize_schedule else np.minimum(wts, 1.0)
-        n_samples = float(n_epochs) * scaled
-        pos_s = n_samples >= 1.0
-        eps = np.where(
-            pos_s,
-            float(n_epochs) / np.where(pos_s, n_samples, 1.0),
-            -1.0,
+        epochs_per_sample = make_epochs_per_sample(
+            wts,
+            params.n_epochs,
+            normalize=params.normalize_schedule,
+            max_weight=global_max_w,
         )
-        eps_neg = eps / float(negative_sample_rate)
-        next_sample = eps.copy()
-        next_neg = np.zeros_like(eps)
+        epochs_per_neg = epochs_per_sample / params.negative_sample_rate
+        next_sample = epochs_per_sample.copy()
+        next_neg = np.zeros_like(epochs_per_sample)
 
         y_batch = embedding[start:end]
 
-        for epoch in range(1, n_epochs + 1):
-            alpha = initial_alpha * (1.0 - float(epoch - 1) / float(n_epochs))
-            slot_order = rng.permutation(k_batch)
-
-            for slot in slot_order:
-                eps_s = eps[:, slot]
-                active_mask = (eps_s > 0.0) & (next_sample[:, slot] <= epoch)
+        for epoch in range(1, params.n_epochs + 1):
+            alpha = params.learning_rate * (
+                1.0 - float(epoch - 1) / float(params.n_epochs)
+            )
+            for slot in rng.permutation(k_batch):
+                ep_sample_slot = epochs_per_sample[:, slot]
+                active_mask = (ep_sample_slot > 0.0) & (next_sample[:, slot] <= epoch)
                 if not np.any(active_mask):
                     continue
 
                 active_idx = np.flatnonzero(active_mask)
-                ref_j = inds[active_idx, slot]
+                _apply_attractive_step(
+                    y_batch,
+                    ref_coords,
+                    active_idx,
+                    inds[active_idx, slot],
+                    alpha=alpha,
+                    a=params.a,
+                    b=params.b,
+                    clip_value=params.clip_value,
+                )
 
-                # --- Attractive update (moving only query point) ---
-                diff = y_batch[active_idx] - tail_embedding[ref_j]
-                dist_sq = np.sum(diff * diff, axis=1)
-                pos_d = dist_sq > 0.0
-                if np.any(pos_d):
-                    d2 = dist_sq[pos_d]
-                    grad_coeff = (-two_a_b * np.power(d2, b - 1.0)) / (
-                        1.0 + a * np.power(d2, b)
-                    )
-                    delta = np.clip(
-                        grad_coeff[:, None] * diff[pos_d], -clip_value, clip_value
-                    )
-                    y_batch[active_idx[pos_d]] += alpha * delta
-
-                # --- Repulsive updates (negative sampling against fixed reference) ---
-                eps_neg_s = eps_neg[active_idx, slot]
+                ep_neg_slot = epochs_per_neg[active_idx, slot]
                 n_neg = np.floor(
-                    (float(epoch) - next_neg[active_idx, slot]) / eps_neg_s
+                    (float(epoch) - next_neg[active_idx, slot]) / ep_neg_slot
                 ).astype(np.int64)
                 n_neg = np.maximum(n_neg, 0)
-                max_neg = int(n_neg.max()) if n_neg.size > 0 else 0
+                _apply_repulsive_steps(
+                    y_batch,
+                    ref_coords,
+                    active_idx,
+                    n_neg,
+                    alpha=alpha,
+                    a=params.a,
+                    b=params.b,
+                    gamma=params.gamma,
+                    clip_value=params.clip_value,
+                    rng=rng,
+                )
 
-                for r in range(max_neg):
-                    sub_mask = r < n_neg
-                    sub_idx = active_idx[sub_mask]
-                    neg_ref = rng.integers(0, n_ref, size=sub_idx.size)
-                    diff_neg = y_batch[sub_idx] - tail_embedding[neg_ref]
-                    dist_sq_neg = np.sum(diff_neg * diff_neg, axis=1)
-                    pos_dn = dist_sq_neg > 0.0
-                    if np.any(pos_dn):
-                        d2n = dist_sq_neg[pos_dn]
-                        grad_coeff_n = two_gamma_b / (
-                            (0.001 + d2n) * (1.0 + a * np.power(d2n, b))
-                        )
-                        delta_n = np.clip(
-                            grad_coeff_n[:, None] * diff_neg[pos_dn],
-                            -clip_value,
-                            clip_value,
-                        )
-                        y_batch[sub_idx[pos_dn]] += alpha * delta_n
-
-                next_sample[active_idx, slot] += eps_s[active_idx]
-                next_neg[active_idx, slot] += n_neg * eps_neg_s
+                next_sample[active_idx, slot] += ep_sample_slot[active_idx]
+                next_neg[active_idx, slot] += n_neg * ep_neg_slot
 
         embedding[start:end] = y_batch
 
     return embedding
+
+
+# ---------------------------------------------------------------------------
+# Optional Numba & umap-learn backends
+# ---------------------------------------------------------------------------
 
 
 @functools.lru_cache(maxsize=1)
@@ -301,88 +416,91 @@ def _get_numba_sgd_kernel() -> _NumbaKernelFn | None:
         return None
 
     def _sgd_kernel(
-        head_emb: FloatArray,
-        tail_emb: FloatArray,
+        query_emb: FloatArray,
+        ref_emb: FloatArray,
         head: IntArray,
         tail: IntArray,
         epochs_per_sample: FloatArray,
-        n_epochs_: int,
-        a_: float,
-        b_: float,
-        gamma_: float,
-        init_alpha_: float,
-        neg_rate_: float,
-        clip_val_: float,
-        seed_: int,
+        n_epochs: int,
+        a: float,
+        b: float,
+        gamma: float,
+        learning_rate: float,
+        negative_sample_rate: float,
+        clip_value: float,
+        seed: int,
     ) -> FloatArray:
-        np.random.seed(seed_)  # noqa: NPY002
+        np.random.seed(seed)  # noqa: NPY002
         n_edges = head.shape[0]
-        n_ref = tail_emb.shape[0]
-        dim = head_emb.shape[1]
+        n_ref = ref_emb.shape[0]
+        dim = query_emb.shape[1]
 
-        epochs_per_neg = epochs_per_sample / neg_rate_
+        epochs_per_neg = epochs_per_sample / negative_sample_rate
         epoch_next_sample = epochs_per_sample.copy()
         epoch_next_neg = np.zeros_like(epochs_per_neg)
 
-        for epoch in range(1, n_epochs_ + 1):
-            alpha = init_alpha_ * (1.0 - float(epoch - 1) / float(n_epochs_))
+        for epoch in range(1, n_epochs + 1):
+            alpha = learning_rate * (1.0 - float(epoch - 1) / float(n_epochs))
             edge_order = np.random.permutation(n_edges)  # noqa: NPY002
             for idx in range(n_edges):
                 edge = edge_order[idx]
-                if epochs_per_sample[edge] <= 0.0:
+                if epochs_per_sample[edge] <= 0.0 or epoch_next_sample[edge] > epoch:
                     continue
-                if epoch_next_sample[edge] <= epoch:
-                    i = head[edge]
-                    j = tail[edge]
 
-                    dist_sq = 0.0
+                i = head[edge]
+                j = tail[edge]
+
+                dist_sq = 0.0
+                for d in range(dim):
+                    diff = query_emb[i, d] - ref_emb[j, d]
+                    dist_sq += diff * diff
+
+                if dist_sq > 0.0:
+                    grad_coeff = (-2.0 * a * b * (dist_sq ** (b - 1.0))) / (
+                        1.0 + a * (dist_sq**b)
+                    )
                     for d in range(dim):
-                        diff = head_emb[i, d] - tail_emb[j, d]
-                        dist_sq += diff * diff
+                        g = grad_coeff * (query_emb[i, d] - ref_emb[j, d])
+                        if g > clip_value:
+                            g = clip_value
+                        elif g < -clip_value:
+                            g = -clip_value
+                        query_emb[i, d] += g * alpha
 
-                    if dist_sq > 0.0:
-                        grad_coeff = (-2.0 * a_ * b_ * (dist_sq ** (b_ - 1.0))) / (
-                            1.0 + a_ * (dist_sq**b_)
+                epoch_next_sample[edge] += epochs_per_sample[edge]
+
+                n_neg = int(
+                    (float(epoch) - epoch_next_neg[edge]) / epochs_per_neg[edge]
+                )
+                if n_neg <= 0:
+                    continue
+
+                for _ in range(n_neg):
+                    k = np.random.randint(0, n_ref)  # noqa: NPY002
+                    dist_sq_n = 0.0
+                    for d in range(dim):
+                        diff_n = query_emb[i, d] - ref_emb[k, d]
+                        dist_sq_n += diff_n * diff_n
+                    if dist_sq_n > 0.0:
+                        grad_coeff_n = (2.0 * gamma * b) / (
+                            (0.001 + dist_sq_n) * (1.0 + a * (dist_sq_n**b))
                         )
                         for d in range(dim):
-                            g = grad_coeff * (head_emb[i, d] - tail_emb[j, d])
-                            if g > clip_val_:
-                                g = clip_val_
-                            elif g < -clip_val_:
-                                g = -clip_val_
-                            head_emb[i, d] += g * alpha
+                            g_n = grad_coeff_n * (query_emb[i, d] - ref_emb[k, d])
+                            if g_n > clip_value:
+                                g_n = clip_value
+                            elif g_n < -clip_value:
+                                g_n = -clip_value
+                            query_emb[i, d] += g_n * alpha
 
-                    epoch_next_sample[edge] += epochs_per_sample[edge]
+                epoch_next_neg[edge] += n_neg * epochs_per_neg[edge]
 
-                    n_neg = int(
-                        (float(epoch) - epoch_next_neg[edge]) / epochs_per_neg[edge]
-                    )
-                    if n_neg > 0:
-                        for _ in range(n_neg):
-                            k = np.random.randint(0, n_ref)  # noqa: NPY002
-                            dist_sq_n = 0.0
-                            for d in range(dim):
-                                diff_n = head_emb[i, d] - tail_emb[k, d]
-                                dist_sq_n += diff_n * diff_n
-                            if dist_sq_n > 0.0:
-                                grad_coeff_n = (2.0 * gamma_ * b_) / (
-                                    (0.001 + dist_sq_n) * (1.0 + a_ * (dist_sq_n**b_))
-                                )
-                                for d in range(dim):
-                                    g_n = grad_coeff_n * (
-                                        head_emb[i, d] - tail_emb[k, d]
-                                    )
-                                    if g_n > clip_val_:
-                                        g_n = clip_val_
-                                    elif g_n < -clip_val_:
-                                        g_n = -clip_val_
-                                    head_emb[i, d] += g_n * alpha
+        return query_emb
 
-                        epoch_next_neg[edge] += n_neg * epochs_per_neg[edge]
-
-        return head_emb
-
-    compiled = numba.njit(_sgd_kernel)
+    try:
+        compiled = numba.njit(cache=True)(_sgd_kernel)
+    except RuntimeError:
+        compiled = numba.njit(_sgd_kernel)
     return cast(_NumbaKernelFn, compiled)
 
 
@@ -400,79 +518,61 @@ def _prepare_active_edges(
             np.empty(0, dtype=np.int64),
             np.empty(0, dtype=np.float64),
         )
-    eps = make_epochs_per_sample(
+    ep = make_epochs_per_sample(
         np.asarray(coo.data, dtype=np.float64),
         n_epochs,
         normalize=normalize_schedule,
     )
-    active = (eps > 0.0) & (eps <= float(n_epochs))
+    active = (ep > 0.0) & (ep <= float(n_epochs))
     return (
         coo.row[active].astype(np.int64, copy=False),
         coo.col[active].astype(np.int64, copy=False),
-        eps[active],
+        ep[active],
     )
 
 
 def _try_optimize_bipartite_numba(
-    head_embedding: FloatArray,
-    tail_embedding: FloatArray,
+    query_embedding: FloatArray,
+    ref_coords: FloatArray,
     W: sparse.csr_matrix,
-    *,
-    n_epochs: int,
-    a: float,
-    b: float,
-    gamma: float,
-    initial_alpha: float,
-    negative_sample_rate: float,
-    clip_value: float,
-    normalize_schedule: bool,
-    random_state: int | None,
+    params: _SGDParams,
 ) -> FloatArray | None:
     """Run cached Numba-accelerated bipartite UMAP SGD if numba is installed."""
     kernel = _get_numba_sgd_kernel()
     if kernel is None:
         return None
 
-    head, tail, eps = _prepare_active_edges(
-        W, n_epochs, normalize_schedule=normalize_schedule
+    head, tail, epochs_per_sample = _prepare_active_edges(
+        W, params.n_epochs, normalize_schedule=params.normalize_schedule
     )
     if head.size == 0:
-        return head_embedding.astype(np.float64, copy=True)
+        return query_embedding.astype(np.float64, copy=True)
 
-    rng = np.random.default_rng(random_state)
+    rng = np.random.default_rng(params.random_state)
     seed = int(rng.integers(0, 0x7FFFFFFF))
 
     return kernel(
-        head_embedding.astype(np.float64, copy=True),
-        tail_embedding.astype(np.float64, copy=False),
+        query_embedding.astype(np.float64, copy=True),
+        ref_coords.astype(np.float64, copy=False),
         head,
         tail,
-        eps,
-        int(n_epochs),
-        float(a),
-        float(b),
-        float(gamma),
-        float(initial_alpha),
-        float(negative_sample_rate),
-        float(clip_value),
+        epochs_per_sample,
+        params.n_epochs,
+        params.a,
+        params.b,
+        params.gamma,
+        params.learning_rate,
+        params.negative_sample_rate,
+        params.clip_value,
         seed,
     )
 
 
 def _try_optimize_bipartite_umap(
-    head_embedding: FloatArray,
-    tail_embedding: FloatArray,
+    query_embedding: FloatArray,
+    ref_coords: FloatArray,
     W: sparse.csr_matrix,
-    *,
-    n_epochs: int,
-    a: float,
-    b: float,
-    gamma: float,
-    initial_alpha: float,
-    negative_sample_rate: float,
-    clip_value: float,
-    normalize_schedule: bool,
-    random_state: int | None,
+    params: _SGDParams,
 ) -> FloatArray | None:
     """Delegate to ``umap.layouts.optimize_layout_euclidean`` (``move_other=False``)."""
     try:
@@ -480,26 +580,26 @@ def _try_optimize_bipartite_umap(
     except ImportError:
         return None
 
+    # Require explicit `move_other` support so fixed-reference semantics are guaranteed
     sig = inspect.signature(optimize_layout_euclidean)
-    supports_move_other = "move_other" in sig.parameters
-    if not supports_move_other and head_embedding.shape[0] == tail_embedding.shape[0]:
+    if "move_other" not in sig.parameters:
         return None
 
-    if clip_value != 4.0:
+    if params.clip_value != 4.0:
         warnings.warn(
             "backend='umap' uses umap-learn's hardcoded gradient clip of 4.0; "
-            f"`clip_value={clip_value}` will be ignored.",
+            f"`clip_value={params.clip_value}` will be ignored.",
             UserWarning,
-            stacklevel=3,
+            stacklevel=4,
         )
 
-    head, tail, eps = _prepare_active_edges(
-        W, n_epochs, normalize_schedule=normalize_schedule
+    head, tail, epochs_per_sample = _prepare_active_edges(
+        W, params.n_epochs, normalize_schedule=params.normalize_schedule
     )
     if head.size == 0:
-        return head_embedding.astype(np.float64, copy=True)
+        return query_embedding.astype(np.float64, copy=True)
 
-    rng = np.random.default_rng(random_state)
+    rng = np.random.default_rng(params.random_state)
     rng_state = rng.integers(
         np.iinfo(np.int64).min,
         np.iinfo(np.int64).max,
@@ -507,48 +607,35 @@ def _try_optimize_bipartite_umap(
         dtype=np.int64,
     )
 
-    kwargs: dict[str, Any] = {
-        "gamma": float(gamma),
-        "initial_alpha": float(initial_alpha),
-        "negative_sample_rate": float(negative_sample_rate),
-        "parallel": False,
-        "verbose": False,
-    }
-    if supports_move_other:
-        kwargs["move_other"] = False
-
+    # umap-learn terminology: head = query points to update, tail = fixed reference
     out = optimize_layout_euclidean(
-        head_embedding.astype(np.float32, copy=True),
-        tail_embedding.astype(np.float32, copy=True),
+        query_embedding.astype(np.float32, copy=True),
+        ref_coords.astype(np.float32, copy=True),
         head.astype(np.int32),
         tail.astype(np.int32),
-        int(n_epochs),
-        int(tail_embedding.shape[0]),
-        eps,
-        float(a),
-        float(b),
+        params.n_epochs,
+        int(ref_coords.shape[0]),
+        epochs_per_sample,
+        params.a,
+        params.b,
         rng_state,
-        **kwargs,
+        gamma=params.gamma,
+        initial_alpha=params.learning_rate,
+        negative_sample_rate=params.negative_sample_rate,
+        parallel=False,
+        verbose=False,
+        move_other=False,
     )
     return np.asarray(out, dtype=np.float64)
 
 
 def _dispatch_sgd_backend(
-    init_work: FloatArray,
+    query_init: FloatArray,
     ref_work: FloatArray,
     W_sgd: sparse.csr_matrix,
+    params: _SGDParams,
     *,
     backend: BackendType,
-    n_epochs: int,
-    a: float,
-    b: float,
-    gamma: float,
-    initial_alpha: float,
-    negative_sample_rate: float,
-    clip_value: float,
-    normalize_schedule: bool,
-    batch_size: int,
-    random_state: int | None,
 ) -> tuple[FloatArray, str]:
     """Dispatch bipartite SGD to the requested or fastest available backend."""
     if backend not in ("auto", "numpy", "numba", "umap"):
@@ -557,24 +644,11 @@ def _dispatch_sgd_backend(
             "Expected 'auto', 'numpy', 'numba', or 'umap'."
         )
 
-    if n_epochs == 0 or W_sgd.nnz == 0:
-        return init_work.copy(), "numpy" if backend == "auto" else backend
+    if params.n_epochs == 0 or W_sgd.nnz == 0:
+        return query_init.copy(), "numpy" if backend == "auto" else backend
 
     if backend in ("auto", "numba"):
-        emb = _try_optimize_bipartite_numba(
-            init_work,
-            ref_work,
-            W_sgd,
-            n_epochs=n_epochs,
-            a=a,
-            b=b,
-            gamma=gamma,
-            initial_alpha=initial_alpha,
-            negative_sample_rate=negative_sample_rate,
-            clip_value=clip_value,
-            normalize_schedule=normalize_schedule,
-            random_state=random_state,
-        )
+        emb = _try_optimize_bipartite_numba(query_init, ref_work, W_sgd, params)
         if emb is not None:
             return emb, "numba"
         if backend == "numba":
@@ -582,46 +656,142 @@ def _dispatch_sgd_backend(
                 "backend='numba' requested, but `numba` is not installed."
             )
 
-    if backend in ("auto", "umap"):
-        emb = _try_optimize_bipartite_umap(
-            init_work,
-            ref_work,
-            W_sgd,
-            n_epochs=n_epochs,
-            a=a,
-            b=b,
-            gamma=gamma,
-            initial_alpha=initial_alpha,
-            negative_sample_rate=negative_sample_rate,
-            clip_value=clip_value,
-            normalize_schedule=normalize_schedule,
-            random_state=random_state,
-        )
+    if backend == "umap":
+        emb = _try_optimize_bipartite_umap(query_init, ref_work, W_sgd, params)
         if emb is not None:
             return emb, "umap"
-        if backend == "umap":
-            raise ImportError(
-                "backend='umap' requested, but a compatible `umap-learn` installation "
-                "was not found (or `move_other=False` is unsupported when "
-                "n_query == n_ref)."
+        raise ImportError(
+            "backend='umap' requested, but a compatible `umap-learn` installation "
+            "with `move_other=False` support was not found."
+        )
+
+    emb = _optimize_bipartite_numpy(query_init, ref_work, W_sgd, params)
+    return emb, "numpy"
+
+
+# ---------------------------------------------------------------------------
+# Initialization & scaling helpers for project_umap_sgd
+# ---------------------------------------------------------------------------
+
+
+def _resolve_ab_params(
+    spread: float,
+    min_dist: float,
+    a: float | None,
+    b: float | None,
+) -> tuple[float, float]:
+    """Resolve explicit ``(a, b)`` or fit them from ``(spread, min_dist)``."""
+    a_opt = require_positive("a", a) if a is not None else None
+    b_opt = require_positive("b", b) if b is not None else None
+    if a_opt is not None and b_opt is not None:
+        return a_opt, b_opt
+    a_fit, b_fit = find_ab_params(spread=spread, min_dist=min_dist)
+    return (a_fit if a_opt is None else a_opt), (b_fit if b_opt is None else b_opt)
+
+
+def _resolve_scale_and_init(
+    W: sparse.csr_matrix,
+    ref_coords: FloatArray,
+    *,
+    init_resolved: Any,
+    init_sigma: float | None,
+    init_kernel: KernelType,
+    auto_scale: bool,
+    spread: float,
+    n_epochs: int,
+    a_explicit: bool,
+    b_explicit: bool,
+    return_details: bool,
+    batch_size: int,
+    random_state: SeedLike,
+) -> tuple[FloatArray, float | None, float]:
+    """Compute initial query coordinates, bandwidth ``sigma``, and ``coord_scale``."""
+    needs_base_scale = (
+        auto_scale
+        or return_details
+        or (
+            isinstance(init_resolved, str)
+            and init_resolved in ("irls", "kde_mode")
+            and init_sigma is None
+        )
+        or (n_epochs > 0 and W.nnz > 0 and not (a_explicit and b_explicit))
+    )
+    base_scale: float | None = (
+        estimate_umap_scale(ref_coords, W, sigma_mult=1.0, random_state=random_state)
+        if needs_base_scale
+        else None
+    )
+
+    sigma_val: float | None = None
+    if init_sigma is not None:
+        sigma_val = init_sigma
+    elif base_scale is not None:
+        sigma_val = _DEFAULT_SIGMA_MULT * base_scale
+
+    init_batch_size = min(batch_size, 2048)
+    if isinstance(init_resolved, str) and init_resolved == "irls":
+        irls_sigma = (
+            sigma_val
+            if sigma_val is not None
+            else _DEFAULT_SIGMA_MULT
+            * estimate_umap_scale(
+                ref_coords, W, sigma_mult=1.0, random_state=random_state
+            )
+        )
+        init_a = 1.0 / (irls_sigma ** (2.0 * _DEFAULT_UMAP_B))
+        y_init, _ = _run_irls_core(
+            W,
+            ref_coords,
+            kernel=init_kernel,
+            sigma_val=irls_sigma,
+            a_val=init_a,
+            b_val=_DEFAULT_UMAP_B,
+            init="kde_mode",
+            max_iter=_SGD_INIT_IRLS_MAX_ITER,
+            tol=1e-4,
+            batch_size=init_batch_size,
+            max_init_neighbors=256,
+            compute_effective_weights=False,
+            random_state=random_state,
+        )
+    else:
+        y_init = initialize_query_embedding(
+            W,
+            ref_coords,
+            init=cast(BaseInitType, init_resolved),
+            sigma=sigma_val,
+            kernel=init_kernel,
+            batch_size=init_batch_size,
+            random_state=random_state,
+        )
+
+    # Map typical intra-neighborhood radius to ~0.5 * spread in native UMAP units
+    coord_scale = 1.0
+    if auto_scale and base_scale is not None:
+        coord_scale = max(base_scale / (0.5 * spread), 1e-12)
+    elif (
+        not auto_scale
+        and base_scale is not None
+        and n_epochs > 0
+        and W.nnz > 0
+        and not (a_explicit and b_explicit)
+    ):
+        scale_ratio = base_scale / (0.5 * spread)
+        if scale_ratio < _SCALE_WARN_LOW or scale_ratio > _SCALE_WARN_HIGH:
+            warnings.warn(
+                f"Reference UMAP local scale ({base_scale:.3g}) differs strongly "
+                f"from `spread={spread}` (ratio={scale_ratio:.3g}). Consider "
+                "passing `auto_scale=True` or setting `(a, b)` explicitly.",
+                UserWarning,
+                stacklevel=3,
             )
 
-    emb = _optimize_bipartite_numpy(
-        init_work,
-        ref_work,
-        W_sgd,
-        n_epochs=n_epochs,
-        a=a,
-        b=b,
-        gamma=gamma,
-        initial_alpha=initial_alpha,
-        negative_sample_rate=negative_sample_rate,
-        clip_value=clip_value,
-        normalize_schedule=normalize_schedule,
-        batch_size=batch_size,
-        random_state=random_state,
-    )
-    return emb, "numpy"
+    return y_init, sigma_val, coord_scale
+
+
+# ---------------------------------------------------------------------------
+# Public API: project_umap_sgd
+# ---------------------------------------------------------------------------
 
 
 @overload
@@ -653,7 +823,7 @@ def project_umap_sgd(
     matrix_attr: str | None = None,
     key_added: str | None = None,
     return_details: Literal[False] = False,
-    random_state: int | None = 0,
+    random_state: SeedLike = 0,
 ) -> FloatArray: ...
 
 
@@ -686,8 +856,41 @@ def project_umap_sgd(
     matrix_attr: str | None = None,
     key_added: str | None = None,
     return_details: Literal[True],
-    random_state: int | None = 0,
+    random_state: SeedLike = 0,
 ) -> ProjectionResult: ...
+
+
+@overload
+def project_umap_sgd(
+    source: SourceLike,
+    ref_umap: RefInputLike | None = None,
+    *,
+    ref_adata: AnnDataLike | None = None,
+    query_adata: AnnDataLike | None = None,
+    min_dist: float = 0.1,
+    spread: float = 1.0,
+    a: float | None = None,
+    b: float | None = None,
+    auto_scale: bool = False,
+    n_epochs: int = 100,
+    learning_rate: float = 1.0,
+    repulsion_strength: float = 1.0,
+    negative_sample_rate: float = 5.0,
+    clip_value: float = 4.0,
+    init: SGDInitType = "irls",
+    init_obsm_key: str | None = None,
+    init_sigma: float | None = None,
+    init_kernel: KernelType = "cauchy",
+    weight_norm: WeightNormType = "row_max",
+    weight_power: float = 1.0,
+    backend: BackendType = "auto",
+    batch_size: int = 4096,
+    obsm_key: str = "X_umap",
+    matrix_attr: str | None = None,
+    key_added: str | None = None,
+    return_details: bool = ...,
+    random_state: SeedLike = 0,
+) -> FloatArray | ProjectionResult: ...
 
 
 def project_umap_sgd(
@@ -718,9 +921,9 @@ def project_umap_sgd(
     matrix_attr: str | None = None,
     key_added: str | None = None,
     return_details: bool = False,
-    random_state: int | None = 0,
+    random_state: SeedLike = 0,
 ) -> FloatArray | ProjectionResult:
-    """Project query cells onto a reference UMAP via fixed-reference SGD (Option 1).
+    """Project query cells onto a reference UMAP via fixed-reference bipartite SGD.
 
     Adapts the out-of-sample layout optimization of ``uwot::umap_transform()`` and
     ``umap-learn``'s ``.transform()`` to operate directly on a precomputed bipartite
@@ -728,12 +931,18 @@ def project_umap_sgd(
     ``AnnData`` objects, or optionally a ``CellMapper`` object) — without requiring
     raw latent vectors or a saved UMAP model.
 
+    Note on reproducibility: ``backend="auto"`` prefers Numba when installed and
+    falls back to the pure-NumPy backend. Because backends differ in edge shuffling
+    and RNG consumption (and NumPy batching depends on ``batch_size``), pass an
+    explicit ``backend`` and fixed ``batch_size`` / ``random_state`` for bit-exact
+    reproducibility across environments.
+
     Parameters
     ----------
     source : MatrixLike | CellMapperLike
         A ``(n_query, n_ref)`` bipartite weighted adjacency matrix (or optionally a
         fitted ``CellMapper``-like object).
-    ref_umap : ArrayLike | AnnDataLike | None, default=None
+    ref_umap : CoordsLike | AnnDataLike | None, default=None
         Reference UMAP coordinates of shape ``(n_ref, n_dims)``, or a reference
         ``AnnData`` object (reads ``.obsm[obsm_key]``). Alternative to ``ref_adata``.
     ref_adata : AnnDataLike | None, default=None
@@ -761,7 +970,7 @@ def project_umap_sgd(
         Number of random reference negative samples per positive edge sample.
     clip_value : float, default=4.0
         Per-coordinate gradient clipping bound (UMAP default is ``4.0``).
-    init : str | ArrayLike, default="irls"
+    init : str | CoordsLike, default="irls"
         One of ``{"irls", "kde_mode", "medoid", "top_neighbor", "weighted_mean",
         "query_obsm"}`` or a custom ``(n_query, n_dims)`` array.
     init_obsm_key : str | None, default=None
@@ -775,7 +984,8 @@ def project_umap_sgd(
     weight_power : float, default=1.0
         Optional exponent applied to input bipartite weights.
     backend : {"auto", "numpy", "numba", "umap"}, default="auto"
-        SGD execution backend.
+        SGD execution backend. ``"auto"`` selects ``"numba"`` if installed, else
+        ``"numpy"``. Pass ``"umap"`` explicitly to use ``umap-learn`` (float32).
     batch_size : int, default=4096
         Maximum query batch size used by the pure-NumPy backend and initialization.
     obsm_key : str, default="X_umap"
@@ -784,11 +994,13 @@ def project_umap_sgd(
     matrix_attr : str | None, default=None
         Explicit attribute name when extracting the matrix from a wrapper object.
     key_added : str | None, default=None
-        If provided, writes projected coordinates to ``query_adata.obsm[key_added]``.
+        If provided, writes a copy of projected coordinates to
+        ``query_adata.obsm[key_added]``.
     return_details : bool, default=False
         If ``True``, return a :class:`ProjectionResult` with diagnostics.
-    random_state : int | None, default=0
-        Random seed for reproducible negative sampling and scale estimation.
+    random_state : int | np.random.Generator | None, default=0
+        Random seed or Generator for reproducible negative sampling and scale
+        estimation.
 
     Returns
     -------
@@ -797,28 +1009,12 @@ def project_umap_sgd(
         :class:`ProjectionResult` when ``return_details=True``.
     """
     valid_init_kernel = _validate_kernel(init_kernel)
-    if n_epochs < 0:
-        raise ValueError(f"`n_epochs` must be non-negative, got {n_epochs}.")
-    if learning_rate < 0.0:
-        raise ValueError(f"`learning_rate` must be non-negative, got {learning_rate}.")
-    if repulsion_strength < 0.0:
-        raise ValueError(
-            f"`repulsion_strength` must be non-negative, got {repulsion_strength}."
-        )
-    if negative_sample_rate <= 0.0:
-        raise ValueError(
-            f"`negative_sample_rate` must be positive, got {negative_sample_rate}."
-        )
-    if clip_value <= 0.0:
-        raise ValueError(f"`clip_value` must be positive, got {clip_value}.")
-    if batch_size <= 0:
-        raise ValueError(f"`batch_size` must be positive, got {batch_size}.")
-    if init_sigma is not None and init_sigma <= 0.0:
-        raise ValueError(f"`init_sigma` must be positive, got {init_sigma}.")
-    if a is not None and a <= 0.0:
-        raise ValueError(f"`a` must be positive, got {a}.")
-    if b is not None and b <= 0.0:
-        raise ValueError(f"`b` must be positive, got {b}.")
+    if isinstance(init, str):
+        _validate_base_init_str(init, allowed_extra=("irls", "query_obsm"))
+    init_sigma_opt = (
+        require_positive("init_sigma", init_sigma) if init_sigma is not None else None
+    )
+    a_val, b_val = _resolve_ab_params(spread, min_dist, a, b)
 
     W, ref_coords, resolved_query_adata = extract_bipartite_inputs(
         source,
@@ -831,90 +1027,13 @@ def project_umap_sgd(
     )
     validate_query_adata_for_write(resolved_query_adata, key_added)
 
-    if a is None or b is None:
-        a_fit, b_fit = find_ab_params(spread=spread, min_dist=min_dist)
-        a_val = a_fit if a is None else float(a)
-        b_val = b_fit if b is None else float(b)
-    else:
-        a_val, b_val = float(a), float(b)
-
-    init_resolved: Any = resolve_query_obsm_init(
-        init,
-        default_init="irls",
-        init_obsm_key=init_obsm_key,
-        query_adata=resolved_query_adata,
-        obsm_key=obsm_key,
-    )
-
-    # Lazily compute base_scale at most once when needed by init, auto_scale, or details
-    needs_sigma = (
-        isinstance(init_resolved, str) and init_resolved in ("irls", "kde_mode")
-    ) or return_details
-    base_scale: float | None = None
-    if auto_scale or (needs_sigma and init_sigma is None):
-        base_scale = estimate_umap_scale(
-            ref_coords, W, sigma_mult=1.0, random_state=random_state
-        )
-
-    sigma_val: float | None = None
-    if init_sigma is not None:
-        sigma_val = float(init_sigma)
-    elif base_scale is not None:
-        sigma_val = 2.0 * base_scale
-
-    # 1. Initialize query coordinates (call _run_irls_core to skip re-validation)
-    init_batch_size = min(batch_size, 2048)
-    if isinstance(init_resolved, str) and init_resolved == "irls":
-        assert sigma_val is not None
-        init_b = 0.9
-        init_a = 1.0 / (sigma_val ** (2.0 * init_b))
-        y_init, _ = _run_irls_core(
-            W,
-            ref_coords,
-            kernel=valid_init_kernel,
-            sigma_val=sigma_val,
-            a_val=init_a,
-            b_val=init_b,
-            init="kde_mode",
-            max_iter=10,
-            tol=1e-4,
-            batch_size=init_batch_size,
-            max_init_neighbors=256,
-            compute_effective_weights=False,
-        )
-    else:
-        y_init = initialize_query_embedding(
-            W,
-            ref_coords,
-            init=cast(BaseInitType, init_resolved),
-            sigma=sigma_val,
-            kernel=valid_init_kernel,
-            batch_size=init_batch_size,
-        )
-
-    # 2. Optional rescaling for non-standard UMAP units (avoid copy when scale == 1)
-    coord_scale = 1.0
-    if auto_scale:
-        assert base_scale is not None
-        coord_scale = max(base_scale / (0.5 * spread), 1e-12)
-        ref_work = ref_coords / coord_scale
-        init_work = y_init / coord_scale
-    else:
-        ref_work = ref_coords
-        init_work = y_init
-
-    # 3. Normalize edge weights and run fixed-reference bipartite SGD
     W_sgd, normalize_schedule = _normalize_bipartite_weights(W, weight_norm=weight_norm)
-    emb_work, chosen_backend = _dispatch_sgd_backend(
-        init_work,
-        ref_work,
-        W_sgd,
-        backend=backend,
+    sgd_params = _SGDParams(
         n_epochs=n_epochs,
         a=a_val,
         b=b_val,
         gamma=repulsion_strength,
-        initial_alpha=learning_rate,
+        learning_rate=learning_rate,
         negative_sample_rate=negative_sample_rate,
         clip_value=clip_value,
         normalize_schedule=normalize_schedule,
@@ -922,12 +1041,56 @@ def project_umap_sgd(
         random_state=random_state,
     )
 
-    projected = emb_work * coord_scale if auto_scale else emb_work
+    init_resolved, init_label = resolve_query_obsm_init(
+        init,
+        default_init="irls",
+        init_obsm_key=init_obsm_key,
+        query_adata=resolved_query_adata,
+        obsm_key=obsm_key,
+    )
 
-    # Preserve NaN for zero-degree query cells
-    empty_rows = np.diff(W.indptr) == 0
-    if np.any(empty_rows):
-        projected[empty_rows] = np.nan
+    y_init, sigma_val, coord_scale = _resolve_scale_and_init(
+        W,
+        ref_coords,
+        init_resolved=init_resolved,
+        init_sigma=init_sigma_opt,
+        init_kernel=valid_init_kernel,
+        auto_scale=auto_scale,
+        spread=spread,
+        n_epochs=sgd_params.n_epochs,
+        a_explicit=a is not None,
+        b_explicit=b is not None,
+        return_details=return_details,
+        batch_size=sgd_params.batch_size,
+        random_state=random_state,
+    )
+
+    n_active_edges = _count_active_edges(
+        W_sgd, sgd_params.n_epochs, normalize_schedule=normalize_schedule
+    )
+    if sgd_params.n_epochs > 0 and W_sgd.nnz > 0 and n_active_edges == 0:
+        warnings.warn(
+            f"No bipartite edges are active over `n_epochs={sgd_params.n_epochs}` "
+            f"(weight_norm='{weight_norm}'); returning initial coordinates unchanged. "
+            "Use `weight_norm='row_max'` or increase `n_epochs`.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    # Avoid extra copies when coord_scale == 1.0
+    if auto_scale:
+        ref_work = ref_coords / coord_scale
+        init_work = y_init / coord_scale
+    else:
+        ref_work = ref_coords
+        init_work = y_init
+
+    emb_work, chosen_backend = _dispatch_sgd_backend(
+        init_work, ref_work, W_sgd, sgd_params, backend=backend
+    )
+
+    projected = emb_work * coord_scale if auto_scale else emb_work
+    mask_empty_rows_nan(W, projected)
 
     if key_added is not None:
         store_in_query_adata(resolved_query_adata, projected, key_added)
@@ -940,7 +1103,7 @@ def project_umap_sgd(
         ref_coords,
         projected,
         sigma=sigma_val,
-        batch_size=batch_size,
+        batch_size=sgd_params.batch_size,
     )
     return ProjectionResult(
         embedding=projected,
@@ -954,14 +1117,16 @@ def project_umap_sgd(
             "spread": spread,
             "auto_scale": auto_scale,
             "coord_scale": coord_scale,
-            "n_epochs": n_epochs,
-            "learning_rate": learning_rate,
-            "repulsion_strength": repulsion_strength,
-            "negative_sample_rate": negative_sample_rate,
-            "clip_value": clip_value,
+            "n_epochs": sgd_params.n_epochs,
+            "n_active_edges": n_active_edges,
+            "learning_rate": sgd_params.learning_rate,
+            "repulsion_strength": sgd_params.gamma,
+            "negative_sample_rate": sgd_params.negative_sample_rate,
+            "clip_value": sgd_params.clip_value,
             "weight_norm": weight_norm,
             "weight_power": weight_power,
-            "init": init if isinstance(init, str) else "custom",
+            "init": init_label,
+            "init_sigma": sigma_val,
             "init_kernel": valid_init_kernel,
             "backend": chosen_backend,
         },
